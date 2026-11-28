@@ -1,0 +1,147 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+enum ImportStatus {
+  UPLOADED
+  QUEUED
+  PROCESSING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+  FAILED
+}
+
+enum FaceStatus {
+  PENDING
+  DETECTED
+  NO_FACE
+  MULTIPLE_FACES
+  EMBEDDING_STORED
+  FAILED
+}
+
+model AdminUser {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model Ward {
+  id         String   @id @default(cuid())
+  wardNumber String   @unique
+  wardName   String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  voters     Voter[]
+}
+
+model Voter {
+  id                   String     @id @default(cuid())
+  voterId              String?    @unique
+  name                 String?
+  normalizedName       String?
+  /// Romanized / English search form of name (Telugu→Latin at import)
+  englishName          String?
+  relativeName         String?
+  englishRelativeName  String?
+  relationType         String?
+  houseNumber          String?
+  age                  Int?
+  gender               String?
+  wardNumber           String?
+  partNumber           String?
+  serialNumber         String?
+  address              String?
+  assemblyConstituency String?
+  imagePath            String?
+  thumbnailPath        String?
+  /// Aligned 112×112 face crop used for ArcFace matching (not the display photo)
+  faceImagePath        String?
+  faceStatus           FaceStatus @default(PENDING)
+  faceError            String?
+  /// ArcFace embedding stored via raw SQL / pgvector (512 dims). Not mapped by Prisma.
+  /// Use $queryRaw for similarity search. Column: face_embedding vector(512)
+  sourcePdf            String?
+  sourcePage           Int?
+  importJobId          String?
+  rawExtractedData     Json?
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  ward      Ward?      @relation(fields: [wardNumber], references: [wardNumber])
+  importJob ImportJob? @relation(fields: [importJobId], references: [id])
+
+  @@index([normalizedName])
+  @@index([englishName])
+  @@index([wardNumber])
+  @@index([houseNumber])
+  @@index([name])
+  @@index([importJobId])
+  @@map("voters")
+}
+
+model ImportJob {
+  id                  String       @id @default(cuid())
+  fileName            String
+  filePath            String
+  fileSizeBytes       BigInt       @default(0)
+  totalPages          Int          @default(0)
+  pagesProcessed      Int          @default(0)
+  currentPage         Int?
+  totalRecordsDetected Int         @default(0)
+  recordsImported     Int          @default(0)
+  recordsUpdated      Int          @default(0)
+  recordsSkipped      Int          @default(0)
+  recordsFailed       Int          @default(0)
+  imagesExtracted     Int          @default(0)
+  facesDetected       Int          @default(0)
+  embeddingsGenerated Int          @default(0)
+  status              ImportStatus @default(UPLOADED)
+  progressPercent     Int          @default(0)
+  errorSummary        String?
+  startedAt           DateTime?
+  completedAt         DateTime?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  errors ImportError[]
+  voters Voter[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("import_jobs")
+}
+
+model ImportError {
+  id              String   @id @default(cuid())
+  importJobId     String
+  pageNumber      Int?
+  recordReference String?
+  errorMessage    String
+  rawData         Json?
+  createdAt       DateTime @default(now())
+
+  importJob ImportJob @relation(fields: [importJobId], references: [id], onDelete: Cascade)
+
+  @@index([importJobId])
+  @@map("import_errors")
+}
+
+model AppSetting {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  @@map("app_settings")
+}

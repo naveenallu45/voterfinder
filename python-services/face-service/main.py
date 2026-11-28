@@ -1,0 +1,263 @@
+"""
+Local-only face / PDF / OCR processing service.
+
+Bind to 127.0.0.1 only — do not expose publicly.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+import face_engine
+import ocr_engine
+from embedding_backfill import get_status as backfill_status
+from embedding_backfill import start_backfill_async
+from import_pipeline import start_import_async
+from pdf_processor import pdf_available
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("face-service")
+
+MAX_IMAGE_MB = int(os.environ.get("MAX_IMAGE_SIZE_MB", "10"))
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    logger.info(
+        "Warming up face stack model=%s detector=%s pack=%s",
+        face_engine.FACE_MODEL,
+        face_engine.DETECTOR_BACKEND,
+        face_engine.INSIGHTFACE_PACK,
+    )
+    try:
+        result = face_engine.warmup()
+        logger.info("Warmup result: %s", result)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Face warmup skipped/failed: %s", exc)
+    yield
+
+
+app = FastAPI(title="VoterFinder Face Service", lifespan=lifespan)
+
+# Local Next.js only
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class CompareRequest(BaseModel):
+    embedding_a: list[float] = Field(..., min_length=64)
+    embedding_b: list[float] = Field(..., min_length=64)
+
+
+class NeonStorageConfig(BaseModel):
+    bucket: Optional[str] = "voterfinderimages"
+    endpoint: Optional[str] = None
+    region: Optional[str] = None
+    access_key_id: Optional[str] = None
+    secret_access_key: Optional[str] = None
+
+
+class ImportStartRequest(BaseModel):
+    job_id: str
+    pdf_path: str
+    database_url: str
+    storage_path: str = "./storage"
+    face_model: Optional[str] = None
+    face_detector: Optional[str] = None
+    ocr_languages: Optional[str] = None
+    neon_storage: Optional[NeonStorageConfig] = None
+    # Production default: embed during import. Set true only for fast text-only imports.
+    skip_face_embeddings: bool = False
+
+
+class EmbeddingBackfillRequest(BaseModel):
+    database_url: Optional[str] = None
+    storage_path: Optional[str] = None
+    neon_storage: Optional[NeonStorageConfig] = None
+    batch_size: int = 50
+    limit: Optional[int] = None
+    force_reindex: bool = False
+
+
+def _load_project_env() -> dict[str, str]:
+    """Read repo-root .env without printing secrets."""
+    env_path = Path(__file__).resolve().parents[2] / ".env"
+    out: dict[str, str] = {}
+    if not env_path.is_file():
+        return out
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        out[key.strip()] = val.strip().strip('"').strip("'")
+    return out
+
+
+def _sanitize_db_url(url: str) -> str:
+    parsed = urlparse(url)
+    drop = {"pgbouncer", "schema", "pool_timeout", "connection_limit"}
+    query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in drop
+    ]
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "model": face_engine.FACE_MODEL,
+        "detector": face_engine.DETECTOR_BACKEND,
+        "backend": face_engine.active_backend(),
+        "insightface_pack": face_engine.INSIGHTFACE_PACK,
+        "insightface_available": face_engine.insightface_available(),
+        "embedding_dim": face_engine.EMBEDDING_DIM,
+        "min_face_confidence": face_engine.MIN_FACE_CONFIDENCE,
+        "min_face_size": face_engine.MIN_FACE_SIZE,
+        "face_size": face_engine.FACE_SIZE,
+        "deepface_available": face_engine.deepface_available(),
+        "ocr_available": ocr_engine.ocr_available(),
+        "pdf_available": pdf_available(),
+        "tesseract": ocr_engine.tesseract_available(),
+        "paddleocr": ocr_engine.paddle_available(),
+        "image_storage": {
+            "display": "jpeg_q98_max1600",
+            "thumbnail": "jpeg_q90_160x200",
+            "face_crop": "png_lossless_112",
+        },
+    }
+
+
+async def _read_image(file: UploadFile) -> bytes:
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(data) > MAX_IMAGE_MB * 1024 * 1024:
+        raise HTTPException(status_code=400, detail=f"Image exceeds {MAX_IMAGE_MB} MB")
+    return data
+
+
+@app.post("/detect")
+async def detect(file: UploadFile = File(...)) -> dict[str, Any]:
+    data = await _read_image(file)
+    try:
+        img = face_engine.decode_image(data)
+        faces = face_engine.detect_faces(img)
+        return {"face_count": len(faces), "faces": faces}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("detect failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/embed")
+async def embed(file: UploadFile = File(...)) -> dict[str, Any]:
+    data = await _read_image(file)
+    try:
+        img = face_engine.decode_image(data)
+        # Live photos: try original + mirror; pick better single-face embed
+        result = face_engine.generate_embedding_best(img)
+        # face_112 is a numpy array for internal storage — never JSON-serialize it
+        return {k: v for k, v in result.items() if k != "face_112"}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("embed failed")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/compare")
+def compare(body: CompareRequest) -> dict[str, float]:
+    try:
+        return face_engine.compare_embeddings(body.embedding_a, body.embedding_b)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/import/start")
+def import_start(body: ImportStartRequest) -> dict[str, Any]:
+    if not os.path.isfile(body.pdf_path):
+        raise HTTPException(status_code=400, detail="PDF path not found")
+    if not body.database_url:
+        raise HTTPException(status_code=400, detail="database_url required")
+
+    if body.ocr_languages:
+        os.environ["OCR_LANGUAGES"] = body.ocr_languages
+    if body.face_model:
+        os.environ["FACE_MODEL"] = body.face_model
+        face_engine.FACE_MODEL = body.face_model
+    if body.face_detector:
+        os.environ["FACE_DETECTOR"] = body.face_detector
+        face_engine.DETECTOR_BACKEND = body.face_detector
+
+    start_import_async(
+        job_id=body.job_id,
+        pdf_path=body.pdf_path,
+        database_url=body.database_url,
+        storage_path=body.storage_path,
+        neon_storage=body.neon_storage.model_dump() if body.neon_storage else None,
+        skip_face_embeddings=body.skip_face_embeddings,
+    )
+    return {
+        "status": "started",
+        "job_id": body.job_id,
+        "skip_face_embeddings": body.skip_face_embeddings,
+    }
+
+
+@app.get("/embeddings/status")
+def embeddings_status() -> dict[str, Any]:
+    return backfill_status()
+
+
+@app.post("/embeddings/backfill")
+def embeddings_backfill(body: EmbeddingBackfillRequest) -> dict[str, Any]:
+    env = _load_project_env()
+    database_url = body.database_url or env.get("DATABASE_URL") or os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise HTTPException(status_code=400, detail="database_url required")
+    database_url = _sanitize_db_url(database_url)
+    storage_path = (
+        body.storage_path
+        or env.get("APP_STORAGE_PATH")
+        or str(Path(__file__).resolve().parents[2] / "storage")
+    )
+    neon = body.neon_storage.model_dump() if body.neon_storage else {
+        "bucket": env.get("NEON_STORAGE_BUCKET"),
+        "endpoint": env.get("AWS_ENDPOINT_URL_S3"),
+        "region": env.get("AWS_REGION"),
+        "access_key_id": env.get("AWS_ACCESS_KEY_ID"),
+        "secret_access_key": env.get("AWS_SECRET_ACCESS_KEY"),
+    }
+    started = start_backfill_async(
+        database_url=database_url,
+        storage_path=storage_path,
+        neon_storage=neon,
+        batch_size=body.batch_size,
+        limit=body.limit,
+        force_reindex=body.force_reindex,
+    )
+    if not started:
+        return {"status": "already_running", **backfill_status()}
+    return {"status": "started", **backfill_status()}
