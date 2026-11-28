@@ -1,7 +1,9 @@
 """
-Local-only face / PDF / OCR processing service.
+Face / PDF / OCR processing service.
 
-Bind to 127.0.0.1 only — do not expose publicly.
+Local: bind 127.0.0.1:8001
+Production: deploy with Docker (Railway/Render/Fly) — not Vercel
+(Vercel Python limit is 500MB; this stack is multi-GB).
 """
 
 from __future__ import annotations
@@ -48,13 +50,17 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="VoterFinder Face Service", lifespan=lifespan)
 
-# Local Next.js only
+_cors = [
+    o.strip()
+    for o in os.environ.get(
+        "CORS_ORIGINS",
+        "http://127.0.0.1:3000,http://localhost:3000,https://voterfinder-f2in.vercel.app",
+    ).split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:3000",
-        "http://localhost:3000",
-    ],
+    allow_origins=_cors,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -76,8 +82,11 @@ class NeonStorageConfig(BaseModel):
 
 class ImportStartRequest(BaseModel):
     job_id: str
-    pdf_path: str
     database_url: str
+    # Local absolute path (dev) OR leave empty when using storage_key (production)
+    pdf_path: Optional[str] = None
+    # Neon Object Storage key, e.g. pdfs/original/....pdf — preferred for remote deploy
+    storage_key: Optional[str] = None
     storage_path: str = "./storage"
     face_model: Optional[str] = None
     face_detector: Optional[str] = None
@@ -195,12 +204,54 @@ def compare(body: CompareRequest) -> dict[str, float]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _resolve_pdf_path(body: ImportStartRequest) -> str:
+    """
+    Prefer Neon storage_key (works across Vercel ↔ Railway).
+    Fall back to local pdf_path for local-only imports.
+    """
+    if body.storage_key:
+        from object_storage import configure as configure_object_storage
+        from object_storage import get_bytes as object_get_bytes
+        from object_storage import is_configured as object_storage_configured
+
+        if body.neon_storage:
+            configure_object_storage(body.neon_storage.model_dump())
+        else:
+            configure_object_storage({})
+        if not object_storage_configured():
+            raise HTTPException(
+                status_code=400,
+                detail="storage_key provided but Neon Object Storage is not configured",
+            )
+        try:
+            data = object_get_bytes(body.storage_key)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=400, detail=f"Failed to download PDF from storage: {exc}"
+            ) from exc
+        tmp_dir = Path("/tmp/voterfinder-imports")
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        name = Path(body.storage_key).name or f"{body.job_id}.pdf"
+        local = tmp_dir / f"{body.job_id}-{name}"
+        local.write_bytes(data)
+        logger.info("Downloaded storage_key=%s -> %s (%s bytes)", body.storage_key, local, len(data))
+        return str(local)
+
+    if body.pdf_path and os.path.isfile(body.pdf_path):
+        return body.pdf_path
+
+    raise HTTPException(
+        status_code=400,
+        detail="Provide storage_key (production) or an existing pdf_path (local)",
+    )
+
+
 @app.post("/import/start")
 def import_start(body: ImportStartRequest) -> dict[str, Any]:
-    if not os.path.isfile(body.pdf_path):
-        raise HTTPException(status_code=400, detail="PDF path not found")
     if not body.database_url:
         raise HTTPException(status_code=400, detail="database_url required")
+
+    pdf_path = _resolve_pdf_path(body)
 
     if body.ocr_languages:
         os.environ["OCR_LANGUAGES"] = body.ocr_languages
@@ -213,7 +264,7 @@ def import_start(body: ImportStartRequest) -> dict[str, Any]:
 
     start_import_async(
         job_id=body.job_id,
-        pdf_path=body.pdf_path,
+        pdf_path=pdf_path,
         database_url=body.database_url,
         storage_path=body.storage_path,
         neon_storage=body.neon_storage.model_dump() if body.neon_storage else None,
@@ -223,6 +274,7 @@ def import_start(body: ImportStartRequest) -> dict[str, Any]:
         "status": "started",
         "job_id": body.job_id,
         "skip_face_embeddings": body.skip_face_embeddings,
+        "pdf_source": "storage_key" if body.storage_key else "pdf_path",
     }
 
 

@@ -125,14 +125,16 @@ function databaseUrlForPython(url: string): string {
 
 export async function processImportJobViaPython(
   jobId: string,
-  pdfPath: string
+  opts: { storageKey?: string; pdfPath?: string }
 ): Promise<{ ok: true; data: unknown } | { ok: false; error: string }> {
   const result = await faceFetch<{ status: string; job_id: string }>("/import/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       job_id: jobId,
-      pdf_path: pdfPath,
+      // Prefer Neon key so remote face-service can download the PDF itself
+      storage_key: opts.storageKey || null,
+      pdf_path: opts.pdfPath || null,
       database_url: databaseUrlForPython(config.databaseUrl),
       storage_path: config.storagePath,
       face_model: config.faceModel,

@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: voterfinder-face
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8001
+      - key: FACE_MODEL
+        value: ArcFace
+      - key: FACE_DETECTOR
+        value: insightface
+      - key: INSIGHTFACE_PACK
+        value: buffalo_l

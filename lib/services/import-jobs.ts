@@ -5,6 +5,7 @@ import {
   materializeToTemp,
   savePdf,
 } from "@/lib/storage/service";
+import { isNeonObjectStorageConfigured } from "@/lib/storage/neon-s3";
 import { processImportJobViaPython } from "@/lib/services/face-client";
 import { sanitizeOriginalFileName } from "@/lib/validators/common";
 import { promises as fs } from "fs";
@@ -27,7 +28,6 @@ export async function createImportJob(params: {
   });
 
   void startImportProcessing(job.id, saved.storageKey);
-
   return job;
 }
 
@@ -42,13 +42,20 @@ export async function startImportProcessing(jobId: string, storageKey: string) {
       },
     });
 
-    // Python needs a local path. Do NOT delete this temp file here — the
-    // import runs in a background thread and will remove it when finished.
-    const tempPdf = await materializeToTemp(storageKey, pathBasename(storageKey));
-    const result = await processImportJobViaPython(jobId, tempPdf);
+    // Production (Neon): pass storage_key — face-service downloads the PDF itself.
+    // Local without Neon: materialize to a temp file and pass pdf_path.
+    let result: Awaited<ReturnType<typeof processImportJobViaPython>>;
+    if (isNeonObjectStorageConfigured()) {
+      result = await processImportJobViaPython(jobId, { storageKey });
+    } else {
+      const tempPdf = await materializeToTemp(storageKey, pathBasename(storageKey));
+      result = await processImportJobViaPython(jobId, { pdfPath: tempPdf });
+      if (!result.ok) {
+        await fs.unlink(tempPdf).catch(() => undefined);
+      }
+    }
 
     if (!result.ok) {
-      await fs.unlink(tempPdf).catch(() => undefined);
       await prisma.importJob.update({
         where: { id: jobId },
         data: {
