@@ -48,7 +48,14 @@ function mergeRankings(
 }
 
 export async function searchByPhoto(imageBuffer: Buffer): Promise<PhotoSearchOutcome> {
-  await ensureStorageLayout();
+  // Durable search photos go to Neon S3; skip local mkdir on Vercel.
+  if (config.keepSearchPhotos) {
+    try {
+      await ensureStorageLayout();
+    } catch {
+      // Non-fatal — embedding search does not require local disk
+    }
+  }
 
   let tempKey: string | null = null;
   try {
@@ -93,16 +100,21 @@ export async function searchByPhoto(imageBuffer: Buffer): Promise<PhotoSearchOut
     }
 
     const threshold = config.faceMatchThreshold;
-    const primaryRanked = await searchSimilarEmbeddings(data.embedding, 12, 0);
-    let ranked = primaryRanked;
+    // Parallel dual search (original + mirrored selfie) for speed
+    const primaryPromise = searchSimilarEmbeddings(data.embedding, 12, 0);
+    const flippedPromise =
+      data.embedding_flipped && data.embedding_flipped.length === data.embedding.length
+        ? searchSimilarEmbeddings(data.embedding_flipped, 12, 0)
+        : Promise.resolve([] as Awaited<ReturnType<typeof searchSimilarEmbeddings>>);
 
-    // Dual search: also query with flipped embedding (handles mirrored selfies)
-    if (data.embedding_flipped && data.embedding_flipped.length === data.embedding.length) {
-      const flippedRanked = await searchSimilarEmbeddings(data.embedding_flipped, 12, 0);
-      ranked = mergeRankings(primaryRanked, flippedRanked).slice(0, 8);
-    } else {
-      ranked = primaryRanked.slice(0, 8);
-    }
+    const [primaryRanked, flippedRanked] = await Promise.all([
+      primaryPromise,
+      flippedPromise,
+    ]);
+    const ranked =
+      flippedRanked.length > 0
+        ? mergeRankings(primaryRanked, flippedRanked).slice(0, 8)
+        : primaryRanked.slice(0, 8);
 
     const best = ranked[0];
     const second = ranked[1];

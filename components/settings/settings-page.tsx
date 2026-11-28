@@ -29,7 +29,7 @@ type Status = {
     embedDuringImport?: boolean;
     serviceStatus?: string;
   };
-  ocr: { available: boolean; languages: string };
+  ocr: { available: boolean; languages: string; note?: string };
   pdf: { available: boolean };
 };
 
@@ -233,13 +233,20 @@ export function SettingsPage() {
           <Row
             label="OCR availability"
             value={
-              <span className="inline-flex items-center gap-2">
-                <Badge tone={status.ocr.available ? "success" : "warning"}>
-                  {status.ocr.available ? "Available" : "Unavailable"}
-                </Badge>
-                <span className="font-normal text-muted-foreground">
-                  {status.ocr.languages}
+              <span className="inline-flex flex-col items-end gap-1 text-right">
+                <span className="inline-flex items-center gap-2">
+                  <Badge tone={status.ocr.available ? "success" : "neutral"}>
+                    {status.ocr.available ? "Available" : "Optional"}
+                  </Badge>
+                  <span className="font-normal text-muted-foreground">
+                    {status.ocr.languages}
+                  </span>
                 </span>
+                {status.ocr.note ? (
+                  <span className="max-w-sm text-xs font-normal text-muted-foreground">
+                    {status.ocr.note}
+                  </span>
+                ) : null}
               </span>
             }
           />

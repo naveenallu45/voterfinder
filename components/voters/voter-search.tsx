@@ -33,7 +33,7 @@ export function VoterSearch() {
   const [result, setResult] = useState<SearchResponse["data"] | null>(null);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQ(q), 300);
+    const t = setTimeout(() => setDebouncedQ(q), 220);
     return () => clearTimeout(t);
   }, [q]);
 

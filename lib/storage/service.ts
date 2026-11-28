@@ -4,6 +4,7 @@ import path from "path";
 import {
   StorageDirs,
   getStorageRoot,
+  isServerlessRuntime,
   resolveSafeStoragePath,
   toStorageKey,
 } from "@/lib/storage/paths";
@@ -22,14 +23,44 @@ export type SavedObject = {
   fileName: string;
 };
 
+async function ensureLocalDir(dir: string): Promise<void> {
+  try {
+    await fs.mkdir(dir, { recursive: true });
+  } catch (error) {
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? String((error as { code: unknown }).code)
+        : "";
+    // Read-only serverless FS — never crash callers (settings / search)
+    if (code === "ENOENT" || code === "EACCES" || code === "EROFS") {
+      console.warn(`[storage] skip mkdir ${dir}: ${code}`);
+      return;
+    }
+    throw error;
+  }
+}
+
 export async function ensureStorageLayout(): Promise<void> {
   if (isNeonObjectStorageConfigured()) {
     await ensureNeonBucket();
-    // Local temp still used for PDF processing scratch files
-    await fs.mkdir(StorageDirs.temp(), { recursive: true });
-    await fs.mkdir(StorageDirs.searchTemp(), { recursive: true });
+    // Durable objects live in Neon S3 — only create local scratch under /tmp
+    if (isServerlessRuntime() || getStorageRoot().startsWith("/tmp")) {
+      await ensureLocalDir(StorageDirs.temp());
+      await ensureLocalDir(StorageDirs.searchTemp());
+    } else {
+      await ensureLocalDir(StorageDirs.temp());
+      await ensureLocalDir(StorageDirs.searchTemp());
+    }
     return;
   }
+
+  if (isServerlessRuntime()) {
+    // No Neon + serverless cannot persist files under /var/task
+    await ensureLocalDir(StorageDirs.temp());
+    await ensureLocalDir(StorageDirs.searchTemp());
+    return;
+  }
+
   const dirs = [
     getStorageRoot(),
     StorageDirs.pdfsOriginal(),
@@ -40,7 +71,7 @@ export async function ensureStorageLayout(): Promise<void> {
     StorageDirs.temp(),
     StorageDirs.searchTemp(),
   ];
-  await Promise.all(dirs.map((d) => fs.mkdir(d, { recursive: true })));
+  await Promise.all(dirs.map((d) => ensureLocalDir(d)));
 }
 
 function randomFileName(ext: string): string {
@@ -71,7 +102,7 @@ async function saveLocal(
   buffer: Buffer,
   extension: string
 ): Promise<SavedObject> {
-  await fs.mkdir(dir, { recursive: true });
+  await ensureLocalDir(dir);
   const fileName = randomFileName(extension);
   const absolutePath = path.join(dir, fileName);
   await fs.writeFile(absolutePath, buffer);
@@ -124,7 +155,6 @@ export async function saveThumbnail(buffer: Buffer, extension = ".jpg") {
 }
 
 export async function saveTempSearchImage(buffer: Buffer, extension = ".jpg") {
-  // Search photos stay local/temp unless KEEP_SEARCH_PHOTOS with Neon
   if (isNeonObjectStorageConfigured()) {
     return saveRemote("temp/search", buffer, extension);
   }
@@ -141,12 +171,13 @@ export async function readStorageFile(storageKey: string): Promise<Buffer> {
 
 /**
  * Materialize a stored object to a local temp path (for Python PDF processing).
+ * On serverless this writes under /tmp.
  */
 export async function materializeToTemp(
   storageKey: string,
   preferredName?: string
 ): Promise<string> {
-  await fs.mkdir(StorageDirs.temp(), { recursive: true });
+  await ensureLocalDir(StorageDirs.temp());
   const base = preferredName || path.basename(storageKey) || "file.bin";
   const localPath = path.join(
     StorageDirs.temp(),

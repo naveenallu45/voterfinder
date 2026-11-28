@@ -115,9 +115,40 @@ def extract_page_text(page: fitz.Page, dpi: int = 200) -> dict[str, Any]:
     }
 
 
+def _is_voter_photo_candidate(
+    pixel_w: int,
+    pixel_h: int,
+    display_w: float,
+    display_h: float,
+) -> bool:
+    """
+    Keep ID-card portraits; drop icons, logos, and page backgrounds.
+
+    Prefer on-page display aspect when available — some rolls embed tall
+    decoded bitmaps (e.g. 457×1024) that still display as normal portraits.
+    """
+    if pixel_w < 48 or pixel_h < 48:
+        return False
+    if pixel_w > 2200 and pixel_h > 2200:
+        return False
+
+    # Wide header / emblem strips (common on pages 1–2)
+    if display_w > 0 and display_h > 0:
+        display_ratio = display_h / max(display_w, 1.0)
+        if display_w >= 280 and display_ratio < 0.55:
+            return False
+        if 0.45 <= display_ratio <= 3.2:
+            return True
+
+    pixel_ratio = pixel_h / max(pixel_w, 1)
+    # Intrinsic pixels: allow taller embeds that previously got dropped (~2.2+)
+    return 0.5 <= pixel_ratio <= 3.2
+
+
 def extract_embedded_images(doc: fitz.Document, page: fitz.Page) -> list[dict[str, Any]]:
     """
     Extract voter-photo candidates with page positions.
+    One placement rect → one candidate (same xref can appear in multiple slots).
     Sorted top→bottom, left→right so they align with reading-order text blocks.
     """
     candidates: list[dict[str, Any]] = []
@@ -140,41 +171,39 @@ def extract_embedded_images(doc: fitz.Document, page: fitz.Page) -> list[dict[st
                 h = int(base.get("height") or 0)
             if not data:
                 continue
-            # Skip icons / decorative marks
-            if w < 48 or h < 48:
-                continue
-            # Skip full-page backgrounds
-            if w > 2200 and h > 2200:
-                continue
-            ratio = h / max(w, 1)
-            # Keep portrait / near-square ID photos
-            if not (0.7 <= ratio <= 1.8):
-                continue
 
-            rects = []
+            rects: list[Any] = []
             try:
                 rects = list(page.get_image_rects(xref) or [])
             except Exception:  # noqa: BLE001
                 rects = []
-            if not rects:
-                # Fall back: unknown position — put at end in discovery order
-                y0, x0, y1, x1 = 1e9, 1e9, 1e9, 1e9
-            else:
-                rect = max(rects, key=lambda r: abs((r.x1 - r.x0) * (r.y1 - r.y0)))
-                y0, x0, y1, x1 = float(rect.y0), float(rect.x0), float(rect.y1), float(rect.x1)
 
-            candidates.append(
-                {
-                    "xref": xref,
-                    "data": data,
-                    "y0": y0,
-                    "x0": x0,
-                    "y1": y1,
-                    "x1": x1,
-                    "cy": (y0 + y1) / 2.0,
-                    "cx": (x0 + x1) / 2.0,
-                }
-            )
+            placements: list[tuple[float, float, float, float]]
+            if rects:
+                placements = [
+                    (float(r.y0), float(r.x0), float(r.y1), float(r.x1)) for r in rects
+                ]
+            else:
+                # Unknown position — keep if intrinsic looks like a photo
+                placements = [(1e9, 1e9, 1e9, 1e9)]
+
+            for y0, x0, y1, x1 in placements:
+                display_w = max(0.0, x1 - x0) if x0 < 1e8 else 0.0
+                display_h = max(0.0, y1 - y0) if y0 < 1e8 else 0.0
+                if not _is_voter_photo_candidate(w, h, display_w, display_h):
+                    continue
+                candidates.append(
+                    {
+                        "xref": xref,
+                        "data": data,
+                        "y0": y0,
+                        "x0": x0,
+                        "y1": y1,
+                        "x1": x1,
+                        "cy": (y0 + y1) / 2.0,
+                        "cx": (x0 + x1) / 2.0,
+                    }
+                )
         except Exception as exc:  # noqa: BLE001
             logger.debug("image extract failed xref=%s: %s", xref, exc)
 
@@ -215,8 +244,11 @@ def _pair_photos_to_chunks(
     images: list[dict[str, Any]],
 ) -> list[Optional[bytes]]:
     """
-    Assign each text chunk the spatially nearest unused photo.
-    Prevents 'best portrait score' ordering from scrambling faces across voters.
+    Assign each voter text chunk its own card photo.
+
+    Electoral-roll cards put the portrait to the RIGHT of the EPIC/text block
+    on the same row. Never greedy-fill empty slots from leftover photos — that
+    steals a neighbor's face when one image was filtered out.
     """
     if not chunks:
         return []
@@ -229,35 +261,41 @@ def _pair_photos_to_chunks(
 
     unused = list(range(len(images)))
     assigned: list[Optional[bytes]] = [None] * len(chunks)
+    page_h = float(page.rect.height or 1)
+    page_w = float(page.rect.width or 1)
+    # Same-row tolerance ~ one card height on a typical 3×N roll
+    max_row_delta = page_h * 0.12
+    max_dist = page_h * 0.22
 
     for ci in order:
         ay, ax = anchors[ci]
         if not unused:
             break
         best_j = None
-        best_dist = None
+        best_score = None
         for j in unused:
             img = images[j]
-            # Vertical distance dominates (rows of voter cards)
-            dist = abs(img["cy"] - ay) * 3.0 + abs(img["cx"] - ax)
-            if best_dist is None or dist < best_dist:
-                best_dist = dist
+            dy = abs(img["cy"] - ay)
+            dx = img["cx"] - ax
+            # Prefer photos to the right of the text (card layout)
+            right_bonus = 0.0 if dx >= -page_w * 0.02 else page_w * 0.15
+            # Softly prefer same-row matches
+            row_penalty = 0.0 if dy <= max_row_delta else (dy - max_row_delta) * 4.0
+            score = dy * 3.0 + abs(dx) + right_bonus + row_penalty
+            if best_score is None or score < best_score:
+                best_score = score
                 best_j = j
-        if best_j is None:
+        if best_j is None or best_score is None:
             continue
-        # Reject absurd pairings (photo far from text) — leave unpaired
-        page_h = float(page.rect.height or 1)
-        if best_dist is not None and best_dist > page_h * 0.35:
+        img = images[best_j]
+        dy = abs(img["cy"] - ay)
+        # Reject cross-row / far pairings — leave photo unset rather than steal
+        if dy > max_row_delta * 1.8 or best_score > max_dist:
             continue
-        assigned[ci] = images[best_j]["data"]
+        assigned[ci] = img["data"]
         unused.remove(best_j)
 
-    # If some chunks still empty and photos remain, fill in reading order
-    if unused:
-        for ci in order:
-            if assigned[ci] is None and unused:
-                assigned[ci] = images[unused.pop(0)]["data"]
-
+    # Do NOT assign leftover photos to empty chunks — that caused wrong-neighbor faces.
     return assigned
 
 
@@ -440,7 +478,6 @@ def _voters_from_page(
         return voters, page_ward
 
     photos = _pair_photos_to_chunks(page, chunks, images)
-    assigned_photo_ids = {id(p) for p in photos if p is not None}
 
     for i, chunk in enumerate(chunks):
         fields = parse_voter_fields(chunk, page_number, page_ward)
@@ -478,18 +515,8 @@ def _voters_from_page(
             )
         )
 
-    # Leftover photos with no text chunk
-    for i, img in enumerate(images):
-        if id(img["data"]) in assigned_photo_ids:
-            continue
-        voters.append(
-            ExtractedVoter(
-                page_number=page_number,
-                ward_number=page_ward,
-                photo_bytes=img["data"],
-                raw_data={"note": "unpaired_image", "image_index": i},
-            )
-        )
+    # Do not create photo-only stub voters from leftover images — that used to
+    # cascade into neighbor-face mismatches when slots were greedily filled.
     return voters, page_ward
 
 
