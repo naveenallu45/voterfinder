@@ -12,6 +12,7 @@ import {
   type SearchIndexEntry,
 } from "@/lib/utils/fuzzy-name";
 import {
+  hasVotersCacheSync,
   readVotersCache,
   readWardsCache,
   writeVotersCache,
@@ -37,33 +38,21 @@ type SearchResponse = {
 const FIRST_BATCH = 10;
 const NEXT_BATCH = 20;
 
-function hydrateFromCache(ward: string): {
-  items: VoterCardData[];
-  index: SearchIndexEntry<VoterCardData>[];
-} | null {
-  const items = readVotersCache(ward);
-  if (!items?.length) return null;
-  return { items, index: buildSearchIndex(items) };
-}
-
 export function VoterSearch() {
   const [q, setQ] = useState("");
   const [ward, setWard] = useState("all");
   const [wards, setWards] = useState<Ward[]>(() => readWardsCache() || []);
   const [error, setError] = useState<string | null>(null);
-  const cachedBoot = useRef(hydrateFromCache("all"));
-  const [pool, setPool] = useState<VoterCardData[] | null>(
-    () => cachedBoot.current?.items ?? null
-  );
+  const [pool, setPool] = useState<VoterCardData[] | null>(null);
   const [index, setIndex] = useState<SearchIndexEntry<VoterCardData>[] | null>(
-    () => cachedBoot.current?.index ?? null
+    null
   );
-  const [loadingPool, setLoadingPool] = useState(() => !cachedBoot.current);
-  const [refreshing, setRefreshing] = useState(false);
+  const [loadingPool, setLoadingPool] = useState(
+    () => !hasVotersCacheSync("all")
+  );
   const [visibleCount, setVisibleCount] = useState(FIRST_BATCH);
   const requestId = useRef(0);
-  /** Skip progressive reveal once when we already have a full cached list. */
-  const showAllFromCache = useRef(Boolean(cachedBoot.current?.items.length));
+  const showAllFromCache = useRef(false);
 
   useEffect(() => {
     fetch("/api/wards")
@@ -81,34 +70,36 @@ export function VoterSearch() {
   useEffect(() => {
     const id = ++requestId.current;
     setError(null);
+    let hadCache = false;
 
-    // Instant ward switch from cache when available
-    const cached = hydrateFromCache(ward);
-    if (cached) {
-      setPool(cached.items);
-      setIndex(cached.index);
-      setLoadingPool(false);
-      showAllFromCache.current = true;
-      setRefreshing(true);
-    } else {
-      setLoadingPool(true);
-      setPool(null);
-      setIndex(null);
-      showAllFromCache.current = false;
-    }
+    void (async () => {
+      const cachedItems = await readVotersCache(ward);
+      if (id !== requestId.current) return;
 
-    const params = new URLSearchParams({
-      q: "",
-      ward: ward === "all" ? "" : ward,
-    });
+      if (cachedItems !== null) {
+        hadCache = true;
+        setPool(cachedItems);
+        setIndex(buildSearchIndex(cachedItems));
+        setLoadingPool(false);
+        showAllFromCache.current = true;
+      } else {
+        setLoadingPool(true);
+        setPool(null);
+        setIndex(null);
+        showAllFromCache.current = false;
+      }
 
-    fetch(`/api/voters?${params}`)
-      .then((r) => r.json())
-      .then((json: SearchResponse) => {
+      const params = new URLSearchParams({
+        q: "",
+        ward: ward === "all" ? "" : ward,
+      });
+
+      try {
+        const res = await fetch(`/api/voters?${params}`);
+        const json: SearchResponse = await res.json();
         if (id !== requestId.current) return;
         if (!json.success) {
-          // Keep cached list if refresh fails
-          if (!cached) {
+          if (!hadCache) {
             setError(json.error || "Failed to load voters");
             setPool([]);
             setIndex([]);
@@ -116,24 +107,21 @@ export function VoterSearch() {
           return;
         }
         const items = json.data?.items || [];
-        writeVotersCache(ward, items);
-        const built = buildSearchIndex(items);
-        setPool(items);
-        setIndex(built);
-      })
-      .catch(() => {
+        await writeVotersCache(ward, items);
         if (id !== requestId.current) return;
-        if (!cached) {
+        setPool(items);
+        setIndex(buildSearchIndex(items));
+      } catch {
+        if (id !== requestId.current) return;
+        if (!hadCache) {
           setError("Unable to reach the server");
           setPool([]);
           setIndex([]);
         }
-      })
-      .finally(() => {
-        if (id !== requestId.current) return;
-        setLoadingPool(false);
-        setRefreshing(false);
-      });
+      } finally {
+        if (id === requestId.current) setLoadingPool(false);
+      }
+    })();
   }, [ward]);
 
   const query = q.trim();
@@ -146,7 +134,6 @@ export function VoterSearch() {
   }, [pool, index, query]);
 
   useLayoutEffect(() => {
-    // Search: show all matches at once (avoids remounting photos while typing).
     if (query) {
       setVisibleCount(ranked.length || FIRST_BATCH);
       return;
@@ -159,7 +146,6 @@ export function VoterSearch() {
     setVisibleCount(Math.min(FIRST_BATCH, ranked.length || FIRST_BATCH));
   }, [ranked, query]);
 
-  // Browse-only progressive fill (not during search).
   useEffect(() => {
     if (query) return;
     if (ranked.length <= FIRST_BATCH) return;
@@ -278,9 +264,7 @@ export function VoterSearch() {
                 ? `Showing ${visible.length} of ${ranked.length} for “${query}”`
                 : `Showing ${visible.length} of ${ranked.length} voters`}
             </span>
-            {refreshing ? (
-              <span className="text-xs text-muted-foreground/70">refreshing…</span>
-            ) : stillLoadingMore ? (
+            {stillLoadingMore ? (
               <span className="text-xs text-muted-foreground/70">loading more…</span>
             ) : null}
           </div>

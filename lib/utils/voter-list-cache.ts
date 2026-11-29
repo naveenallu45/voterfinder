@@ -1,11 +1,14 @@
 import type { VoterCardData } from "@/components/voters/voter-card";
 
-const PREFIX = "vf_voters_v1:";
-const WARDS_KEY = "vf_wards_v1";
-/** Keep cache for a day — refresh still shows instantly, then soft-updates. */
-const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DB_NAME = "voterfinder_cache";
+const DB_VERSION = 1;
+const STORE = "lists";
+const FLAG_PREFIX = "vf_list_ready_v2:";
+const WARDS_KEY = "vf_wards_v2";
+const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
-type VotersCache = {
+type ListRecord = {
+  ward: string;
   savedAt: number;
   items: VoterCardData[];
 };
@@ -20,42 +23,108 @@ type WardsCache = {
   }>;
 };
 
-function canUseStorage(): boolean {
-  return typeof window !== "undefined" && typeof sessionStorage !== "undefined";
+function canUseWindow(): boolean {
+  return typeof window !== "undefined";
 }
 
 export function votersCacheKey(ward: string): string {
-  return `${PREFIX}${ward || "all"}`;
+  return ward || "all";
 }
 
-export function readVotersCache(ward: string): VoterCardData[] | null {
-  if (!canUseStorage()) return null;
+function readyFlagKey(ward: string): string {
+  return `${FLAG_PREFIX}${votersCacheKey(ward)}`;
+}
+
+/** Sync check — used to skip the boot splash on refresh. */
+export function hasVotersCacheSync(ward: string): boolean {
+  if (!canUseWindow()) return false;
   try {
-    const raw = sessionStorage.getItem(votersCacheKey(ward));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as VotersCache;
-    if (!parsed?.items || !Array.isArray(parsed.items)) return null;
-    if (Date.now() - (parsed.savedAt || 0) > MAX_AGE_MS) return null;
-    return parsed.items;
+    return localStorage.getItem(readyFlagKey(ward)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markVotersCacheReady(ward: string, ready: boolean): void {
+  if (!canUseWindow()) return;
+  try {
+    if (ready) localStorage.setItem(readyFlagKey(ward), "1");
+    else localStorage.removeItem(readyFlagKey(ward));
+  } catch {
+    // ignore
+  }
+}
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE)) {
+        db.createObjectStore(STORE, { keyPath: "ward" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+  });
+}
+
+/** Read full list from IndexedDB (survives refresh; large lists OK). */
+export async function readVotersCache(ward: string): Promise<VoterCardData[] | null> {
+  if (!canUseWindow() || !window.indexedDB) return null;
+  try {
+    const db = await openDb();
+    const row = await new Promise<ListRecord | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE, "readonly");
+      const req = tx.objectStore(STORE).get(votersCacheKey(ward));
+      req.onsuccess = () => resolve(req.result as ListRecord | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (!row?.items || !Array.isArray(row.items)) {
+      markVotersCacheReady(ward, false);
+      return null;
+    }
+    if (Date.now() - (row.savedAt || 0) > MAX_AGE_MS) {
+      markVotersCacheReady(ward, false);
+      return null;
+    }
+    markVotersCacheReady(ward, true);
+    return row.items;
   } catch {
     return null;
   }
 }
 
-export function writeVotersCache(ward: string, items: VoterCardData[]): void {
-  if (!canUseStorage()) return;
+export async function writeVotersCache(
+  ward: string,
+  items: VoterCardData[]
+): Promise<void> {
+  if (!canUseWindow() || !window.indexedDB) return;
   try {
-    const payload: VotersCache = { savedAt: Date.now(), items };
-    sessionStorage.setItem(votersCacheKey(ward), JSON.stringify(payload));
+    const db = await openDb();
+    const record: ListRecord = {
+      ward: votersCacheKey(ward),
+      savedAt: Date.now(),
+      items,
+    };
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, "readwrite");
+      tx.objectStore(STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    markVotersCacheReady(ward, true);
   } catch {
-    // Quota / private mode — ignore
+    markVotersCacheReady(ward, false);
   }
 }
 
 export function readWardsCache(): WardsCache["wards"] | null {
-  if (!canUseStorage()) return null;
+  if (!canUseWindow()) return null;
   try {
-    const raw = sessionStorage.getItem(WARDS_KEY);
+    const raw = localStorage.getItem(WARDS_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WardsCache;
     if (!parsed?.wards || !Array.isArray(parsed.wards)) return null;
@@ -67,10 +136,10 @@ export function readWardsCache(): WardsCache["wards"] | null {
 }
 
 export function writeWardsCache(wards: WardsCache["wards"]): void {
-  if (!canUseStorage()) return;
+  if (!canUseWindow()) return;
   try {
     const payload: WardsCache = { savedAt: Date.now(), wards };
-    sessionStorage.setItem(WARDS_KEY, JSON.stringify(payload));
+    localStorage.setItem(WARDS_KEY, JSON.stringify(payload));
   } catch {
     // ignore
   }

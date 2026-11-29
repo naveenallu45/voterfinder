@@ -1,8 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Users } from "lucide-react";
-import { readVotersCache, writeVotersCache } from "@/lib/utils/voter-list-cache";
+import {
+  hasVotersCacheSync,
+  readVotersCache,
+  writeVotersCache,
+} from "@/lib/utils/voter-list-cache";
 import type { VoterCardData } from "@/components/voters/voter-card";
 
 type SearchResponse = {
@@ -11,52 +15,53 @@ type SearchResponse = {
   error?: string;
 };
 
-async function fetchVoterList(): Promise<VoterCardData[]> {
-  const cached = readVotersCache("all");
-  if (cached !== null) return cached;
-
+async function loadListFromNetwork(): Promise<VoterCardData[]> {
   const res = await fetch("/api/voters?q=&ward=");
   const json: SearchResponse = await res.json();
   if (!json.success) {
     throw new Error(json.error || "Failed to load voters");
   }
   const items = json.data?.items || [];
-  writeVotersCache("all", items);
+  await writeVotersCache("all", items);
   return items;
 }
 
-async function softRefreshList(): Promise<void> {
-  try {
-    const res = await fetch("/api/voters?q=&ward=");
-    const json: SearchResponse = await res.json();
-    if (!json.success) return;
-    writeVotersCache("all", json.data?.items || []);
-  } catch {
-    // ignore
-  }
-}
-
 /**
- * Opens as soon as the voter list is ready (session cache = instant).
- * Photos load from the browser HTTP cache — not re-downloaded every search/refresh.
+ * Opens instantly on refresh when the list is already cached (IndexedDB).
+ * Only the first visit (or cleared cache) shows the loading screen.
  */
 export function VotersBootGate({ children }: { children: React.ReactNode }) {
-  const [ready, setReady] = useState(() => readVotersCache("all") !== null);
+  const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Before paint: if we already have a cache flag, open immediately (no splash).
+  useLayoutEffect(() => {
+    if (hasVotersCacheSync("all")) {
+      setReady(true);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
 
     async function boot() {
       try {
-        await fetchVoterList();
+        const cached = await readVotersCache("all");
+        if (cancelled) return;
+
+        if (cached !== null) {
+          setReady(true);
+          // Quiet background refresh — never show splash again
+          void loadListFromNetwork().catch(() => undefined);
+          return;
+        }
+
+        await loadListFromNetwork();
         if (cancelled) return;
         setReady(true);
-        void softRefreshList();
       } catch (e) {
         if (cancelled) return;
-        // If we already opened from cache, keep UI up
-        if (readVotersCache("all") !== null) {
+        if (hasVotersCacheSync("all")) {
           setReady(true);
           return;
         }
