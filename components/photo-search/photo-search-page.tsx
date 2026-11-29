@@ -96,7 +96,13 @@ export function PhotoSearchPage() {
                   <div className="h-20 w-16 shrink-0 overflow-hidden rounded-xl border border-border bg-muted">
                     {src ? (
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img src={src} alt="" className="h-full w-full object-cover" />
+                      <img
+                        src={src}
+                        alt=""
+                        className="h-full w-full object-cover"
+                        loading="eager"
+                        decoding="async"
+                      />
                     ) : (
                       <div className="flex h-full items-center justify-center text-muted-foreground">
                         <User className="h-5 w-5" />

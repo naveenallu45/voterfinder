@@ -93,7 +93,6 @@ export const VoterCard = memo(function VoterCard({
   return (
     <article
       className="flex gap-3 rounded-2xl border border-border bg-white p-3 sm:gap-4 sm:p-4"
-      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 140px" }}
     >
       <div className="h-28 w-20 shrink-0 overflow-hidden rounded-xl border border-border bg-muted sm:h-24">
         {src ? (
@@ -102,7 +101,7 @@ export const VoterCard = memo(function VoterCard({
             src={src}
             alt=""
             className="h-full w-full object-cover"
-            loading="lazy"
+            loading="eager"
             decoding="async"
           />
         ) : (
