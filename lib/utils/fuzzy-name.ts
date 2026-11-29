@@ -119,8 +119,9 @@ export function bestSpellScore(field: string | null | undefined, query: string):
     const skel = consonantSkeleton(token);
 
     if (token === q) best = Math.max(best, 100);
-    else if (token.startsWith(q) || q.startsWith(token)) best = Math.max(best, 88);
-    else if (token.includes(q)) best = Math.max(best, 70);
+    else if (token.startsWith(q)) best = Math.max(best, 88);
+    else if (q.startsWith(token) && token.length >= 4) best = Math.max(best, 82);
+    else if (token.includes(q) && q.length >= 3) best = Math.max(best, 70);
     else if (folded === foldedQ) best = Math.max(best, 92);
     else if (folded.startsWith(foldedQ) || foldedQ.startsWith(folded)) best = Math.max(best, 80);
     else if (skelQ.length >= 2 && skel.length >= 2 && skel === skelQ) {
@@ -364,4 +365,173 @@ export function countTokenHits(
     if (matched) hits += 1;
   }
   return hits;
+}
+
+export type RankableVoter = {
+  englishName?: string | null;
+  name?: string | null;
+  englishRelativeName?: string | null;
+  relativeName?: string | null;
+  voterId?: string | null;
+};
+
+function wordScoreOnField(field: string, word: string): number {
+  const lower = field.toLowerCase();
+  const tokens = lower
+    .split(/\s+/)
+    .map((t) => t.replace(/[^a-z0-9]/g, ""))
+    .filter(Boolean);
+  if (tokens.includes(word)) return 100;
+  // Prefer earlier name tokens (given name before surname)
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.startsWith(word) && word.length >= 2) {
+      return Math.max(90 - i * 2, 80);
+    }
+    if (word.length >= 3 && t.includes(word)) {
+      return Math.max(85 - i * 2, 75);
+    }
+  }
+  return bestSpellScore(field, word);
+}
+
+/**
+ * High-resolution relevance for sorting (higher = more relevant).
+ * Exact / full-name / first-token hits beat soft spell and relative-only hits.
+ */
+export function relevanceScore(voter: RankableVoter, query: string): number {
+  const q = query.trim().toLowerCase();
+  if (!q) return 0;
+
+  const person = [voter.englishName, voter.name].filter(
+    (f): f is string => Boolean(f && f.trim())
+  );
+  const other = [voter.englishRelativeName, voter.relativeName, voter.voterId].filter(
+    (f): f is string => Boolean(f && f.trim())
+  );
+
+  const englishQ = q.replace(/[^a-z0-9\s]/gi, " ").replace(/\s+/g, " ").trim();
+  const compact = q.replace(/\s+/g, "");
+  const looksLikeEpic = /^[a-z]{2,5}\d{3,12}$/i.test(compact);
+
+  // EPIC / voter ID — never soft-match names against ID strings
+  if (looksLikeEpic || (/^\d{3,}$/.test(compact) && compact.length >= 4)) {
+    if (!voter.voterId) return 0;
+    const vid = voter.voterId.toLowerCase().replace(/\s+/g, "");
+    if (vid === compact) return 990_000;
+    if (vid.startsWith(compact) && compact.length >= 3) return 920_000;
+    if (compact.length >= 4 && vid.includes(compact)) return 850_000;
+    return 0;
+  }
+
+  const words = searchTokens(englishQ)
+    .map((t) => t.replace(/[^a-z0-9]/gi, ""))
+    .filter((t) => t.length >= 2);
+
+  if (!words.length && !/[a-z0-9]/i.test(q)) {
+    // Telugu / non-latin: substring boost
+    let best = 0;
+    for (const f of [...person, ...other]) {
+      const fl = f.toLowerCase();
+      if (fl === q) best = Math.max(best, 1_000_000);
+      else if (fl.startsWith(q)) best = Math.max(best, 900_000);
+      else if (fl.includes(q)) best = Math.max(best, 700_000);
+    }
+    return best;
+  }
+
+  if (!words.length) return 0;
+
+  // Exact full English name
+  for (const f of person) {
+    const fl = f.toLowerCase().trim();
+    if (fl === englishQ || fl === q) return 1_000_000;
+    if (englishQ.includes(" ") && fl.includes(englishQ)) return 950_000;
+  }
+
+  if (voter.voterId) {
+    const vid = voter.voterId.toLowerCase().replace(/\s+/g, "");
+    if (vid === compact) return 990_000;
+    if (vid.startsWith(compact) && compact.length >= 3) return 920_000;
+  }
+
+  // Alphabetic epic-prefix style queries (e.g. "AEX") — ID only, skip name soft-match noise
+  if (/^[a-z]{2,5}$/i.test(compact) && voter.voterId) {
+    const vid = voter.voterId.toLowerCase().replace(/\s+/g, "");
+    if (vid.startsWith(compact.toLowerCase())) return 920_000;
+  }
+
+  const scoreWord = (w: string): { person: number; other: number; pos: number } => {
+    let personBest = 0;
+    let pos = 99;
+    for (const f of person) {
+      const s = wordScoreOnField(f, w);
+      if (s > personBest) personBest = s;
+      const tokens = f
+        .toLowerCase()
+        .split(/\s+/)
+        .map((t) => t.replace(/[^a-z0-9]/g, ""));
+      const idx = tokens.findIndex(
+        (t) => t === w || t.startsWith(w) || bestSpellScore(t, w) >= 78
+      );
+      if (idx >= 0) pos = Math.min(pos, idx);
+    }
+    let otherBest = 0;
+    for (const f of other) {
+      otherBest = Math.max(otherBest, wordScoreOnField(f, w));
+    }
+    return { person: personBest, other: otherBest, pos };
+  };
+
+  const parts = words.map(scoreWord);
+  const MIN = 58;
+  if (words.length > 1 && parts.some((p) => Math.max(p.person, p.other) < MIN)) {
+    return 0;
+  }
+
+  const personScores = parts.map((p) => p.person);
+  const combined = parts.map((p) => Math.max(p.person, p.other - 8));
+  const maxCombined = Math.max(...combined, 0);
+  if (maxCombined < MIN) return 0;
+
+  const avg = combined.reduce((a, b) => a + b, 0) / combined.length;
+  const allPersonExact = personScores.every((s) => s >= 100);
+  const allStrong = combined.every((s) => s >= 88);
+  const earliest = Math.min(...parts.map((p) => p.pos));
+  const nameLen = (voter.englishName || voter.name || "").length;
+
+  // Tiered score so exact/person beats soft/relative
+  let tier = 0;
+  if (allPersonExact) tier = 800_000;
+  else if (allStrong && personScores.every((s) => s >= 88)) tier = 700_000;
+  else if (personScores.some((s) => s >= 100)) tier = 600_000;
+  else if (personScores.some((s) => s >= 88)) tier = 500_000;
+  else if (combined.some((s) => s >= 78)) tier = 400_000;
+  else tier = 300_000;
+
+  const quality = Math.round(avg * 1000);
+  const positionBonus = Math.max(0, 50 - earliest * 10) * 100;
+  const brevityBonus = Math.max(0, 40 - Math.min(nameLen, 40));
+
+  return tier + quality + positionBonus + brevityBonus;
+}
+
+/** Filter + sort voters so the most relevant matches appear first. */
+export function rankVotersByQuery<T extends RankableVoter>(
+  voters: T[],
+  query: string
+): T[] {
+  const q = query.trim();
+  if (!q) return voters;
+
+  return voters
+    .map((v) => ({ v, score: relevanceScore(v, q) }))
+    .filter((row) => row.score > 0)
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return (a.v.englishName || a.v.name || "").localeCompare(
+        b.v.englishName || b.v.name || ""
+      );
+    })
+    .map((row) => row.v);
 }

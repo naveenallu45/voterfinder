@@ -1,11 +1,12 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
 import {
-  bestSpellScore,
   consonantSkeletonRegex,
   countTokenHits,
   flexibleVowelRegex,
   phoneticFold,
+  rankVotersByQuery,
+  relevanceScore,
   searchTokens,
   spellClose,
   spellingVariants,
@@ -241,90 +242,6 @@ async function searchVotersSql(params: {
   return prisma.$queryRawUnsafe<ListRow[]>(sql, ...values);
 }
 
-/** Score one query word against one field (exact spelling > soft spell). */
-function scoreWordAgainstField(field: string, word: string): number {
-  const lower = field.toLowerCase();
-  const fieldTokens = lower
-    .split(/\s+/)
-    .map((t) => t.replace(/[^a-z0-9]/g, ""))
-    .filter(Boolean);
-
-  if (fieldTokens.includes(word)) return 100;
-  if (fieldTokens.some((t) => t.startsWith(word) && word.length >= 2)) return 90;
-  if (word.length >= 3 && fieldTokens.some((t) => t.includes(word))) return 85;
-  return bestSpellScore(field, word);
-}
-
-/**
- * Rank by word: exact spelling first, then soft/phonetic spell.
- * Multi-word queries need every word to match (exact or soft).
- */
-function spellRankScore(
-  voter: ListRow,
-  query: string,
-  englishQ: string,
-  tokens: string[]
-): number {
-  const split = withSplitNames(voter);
-  const personFields = [split.englishName, split.name].filter(
-    (f): f is string => Boolean(f && f.trim())
-  );
-  const otherFields = [
-    split.englishRelativeName,
-    split.relativeName,
-    voter.voterId,
-  ].filter((f): f is string => Boolean(f && f.trim()));
-
-  if (!personFields.length && !otherFields.length) return 0;
-
-  const qPhrase = englishQ.toLowerCase().trim() || query.toLowerCase().trim();
-  const qRaw = query.toLowerCase().trim();
-  const words =
-    tokens.length > 0
-      ? tokens.map((t) => t.replace(/[^a-z0-9]/gi, "")).filter((t) => t.length >= 2)
-      : [qPhrase.replace(/[^a-z0-9]/gi, "")].filter((t) => t.length >= 2);
-
-  if (!words.length) return 0;
-
-  // Exact full record name (person fields only)
-  for (const field of personFields) {
-    const f = field.toLowerCase().trim();
-    if (f === qPhrase || f === qRaw) return 100;
-    // Multi-word phrase contained in the name (single words scored below as exact tokens → 100)
-    if (qPhrase.includes(" ") && qPhrase.length >= 4 && f.includes(qPhrase)) return 98;
-  }
-
-  const scoreWord = (w: string): number => {
-    let best = 0;
-    for (const field of personFields) {
-      best = Math.max(best, scoreWordAgainstField(field, w));
-    }
-    // Relative / voter ID count, but slightly below person-name hits
-    for (const field of otherFields) {
-      const s = scoreWordAgainstField(field, w);
-      best = Math.max(best, s >= 100 ? 94 : Math.max(0, s - 6));
-    }
-    return best;
-  };
-
-  const wordScores = words.map(scoreWord);
-
-  // Multi-word: every word must soft-match
-  const MIN_WORD = 58;
-  if (words.length > 1 && wordScores.some((s) => s < MIN_WORD)) {
-    return 0;
-  }
-
-  const avg = wordScores.reduce((a, b) => a + b, 0) / wordScores.length;
-  const allExact = wordScores.every((s) => s >= 100);
-  const allStrong = wordScores.every((s) => s >= 88);
-
-  if (allExact) return 100;
-  if (allStrong) return Math.min(99, Math.round(92 + avg / 25));
-  if (words.length === 1) return Math.round(wordScores[0]!);
-  return Math.round(avg);
-}
-
 export async function searchVoters(params: {
   q: string;
   ward: string;
@@ -358,24 +275,14 @@ export async function searchVoters(params: {
   const looksLikeEpic = /^[A-Z]{2,5}\d{4,10}$/i.test(query.replace(/\s+/g, ""));
   const tokens = searchTokens(isLatin ? englishQ : query);
 
-  // Latin name search: spell-rank the full (ward-filtered) list — no exact spelling needed.
+  // Latin / soft-spell: rank full ward pool — most relevant first.
   if (isLatin && !looksLikeEpic && englishQ.replace(/[^a-z0-9]/g, "").length >= 2) {
     const pool = await prisma.voter.findMany({
       where,
       select: LIST_SELECT,
     });
-    const MIN_SCORE = 58; // near spell / sound — not exact spelling
-    let ranked = pool
-      .map((v) => ({ v, score: spellRankScore(v, query, englishQ, tokens) }))
-      .filter((row) => row.score >= MIN_SCORE)
-      .sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        return (a.v.englishName || "").localeCompare(b.v.englishName || "");
-      })
-      .map((row) => withSplitNames(row.v));
-
+    let ranked = rankVotersByQuery(pool.map(withSplitNames), query);
     if (limit) ranked = ranked.slice(0, limit);
-
     return { items: ranked, total: ranked.length };
   }
 
@@ -424,22 +331,21 @@ export async function searchVoters(params: {
     });
   }
 
-  items.sort((a, b) => {
-    const diff =
+  const mapped = items.map(withSplitNames);
+  mapped.sort((a, b) => {
+    const byRel = relevanceScore(b, query) - relevanceScore(a, query);
+    if (byRel !== 0) return byRel;
+    const byLegacy =
       rankScore(b, query, englishQ, foldedQ, tokens) -
       rankScore(a, query, englishQ, foldedQ, tokens);
-    if (diff !== 0) return diff;
-    const wardCmp = (a.wardNumber || "").localeCompare(b.wardNumber || "");
-    if (wardCmp !== 0) return wardCmp;
+    if (byLegacy !== 0) return byLegacy;
     return (a.englishName || a.name || "").localeCompare(b.englishName || b.name || "");
   });
 
-  if (limit) items = items.slice(0, limit);
-  const mapped = items.map(withSplitNames);
-
+  const out = limit ? mapped.slice(0, limit) : mapped;
   return {
-    items: mapped,
-    total: mapped.length,
+    items: out,
+    total: out.length,
   };
 }
 

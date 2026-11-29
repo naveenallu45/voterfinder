@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FileUp, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { EmptyState } from "@/components/ui/empty-state";
 import { VoterCard, type VoterCardData } from "@/components/voters/voter-card";
+import { rankVotersByQuery } from "@/lib/utils/fuzzy-name";
 
 type Ward = {
   id: string;
@@ -25,17 +26,17 @@ type SearchResponse = {
 
 export function VoterSearch() {
   const [q, setQ] = useState("");
-  const [debouncedQ, setDebouncedQ] = useState("");
+  const [liveQ, setLiveQ] = useState("");
   const [ward, setWard] = useState("all");
   const [wards, setWards] = useState<Ward[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<SearchResponse["data"] | null>(null);
-  const [initialLoading, setInitialLoading] = useState(true);
-  const [isPending, startTransition] = useTransition();
+  const [pool, setPool] = useState<VoterCardData[] | null>(null);
+  const [loadingPool, setLoadingPool] = useState(true);
   const requestId = useRef(0);
 
+  // Auto-search as you type (no Enter needed); short debounce keeps typing smooth.
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQ(q.trim()), 140);
+    const t = setTimeout(() => setLiveQ(q.trim()), 80);
     return () => clearTimeout(t);
   }, [q]);
 
@@ -48,38 +49,50 @@ export function VoterSearch() {
       .catch(() => undefined);
   }, []);
 
-  const load = useCallback(async () => {
-    const id = ++requestId.current;
-    setError(null);
-    try {
-      const params = new URLSearchParams({
-        q: debouncedQ,
-        ward: ward === "all" ? "" : ward,
-      });
-      const res = await fetch(`/api/voters?${params}`);
-      const json: SearchResponse = await res.json();
-      if (id !== requestId.current) return;
-      if (!json.success) {
-        setError(json.error || "Search failed");
-        return;
-      }
-      startTransition(() => {
-        setResult(json.data || null);
-        setInitialLoading(false);
-      });
-    } catch {
-      if (id !== requestId.current) return;
-      setError("Unable to reach the server");
-      setInitialLoading(false);
-    }
-  }, [debouncedQ, ward]);
-
+  // Load full ward list once — search ranks client-side (no reload per keystroke).
   useEffect(() => {
-    void load();
-  }, [load]);
+    const id = ++requestId.current;
+    setLoadingPool(true);
+    setError(null);
 
-  const emptyDb = result && result.total === 0 && !debouncedQ && ward === "all";
-  const showInitialSpinner = initialLoading && !result;
+    const params = new URLSearchParams({
+      q: "",
+      ward: ward === "all" ? "" : ward,
+    });
+
+    fetch(`/api/voters?${params}`)
+      .then((r) => r.json())
+      .then((json: SearchResponse) => {
+        if (id !== requestId.current) return;
+        if (!json.success) {
+          setError(json.error || "Failed to load voters");
+          setPool([]);
+          return;
+        }
+        setPool(json.data?.items || []);
+      })
+      .catch(() => {
+        if (id !== requestId.current) return;
+        setError("Unable to reach the server");
+        setPool([]);
+      })
+      .finally(() => {
+        if (id === requestId.current) setLoadingPool(false);
+      });
+  }, [ward]);
+
+  const filtered = useMemo(() => {
+    if (!pool) return [];
+    if (!liveQ) return pool;
+    return rankVotersByQuery(pool, liveQ);
+  }, [pool, liveQ]);
+
+  const emptyDb = pool !== null && pool.length === 0 && ward === "all" && !error;
+  const showInitialSpinner = loadingPool && pool === null;
+
+  function applyNow(value?: string) {
+    setLiveQ((value ?? q).trim());
+  }
 
   return (
     <div className="space-y-6">
@@ -90,17 +103,28 @@ export function VoterSearch() {
       </div>
 
       <div className="rounded-2xl border border-border bg-white p-4 sm:p-5">
-        <div className="flex flex-col gap-3 sm:flex-row">
+        <form
+          className="flex flex-col gap-3 sm:flex-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            applyNow();
+          }}
+        >
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              type="search"
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder=""
               className="h-12 pl-10 text-base"
               aria-label="Search voters"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
               spellCheck={false}
+              enterKeyHint="search"
+              inputMode="search"
             />
           </div>
           <Select
@@ -117,7 +141,7 @@ export function VoterSearch() {
               </option>
             ))}
           </Select>
-        </div>
+        </form>
       </div>
 
       {error ? (
@@ -138,7 +162,7 @@ export function VoterSearch() {
           actionHref="/import"
           actionLabel="Import PDF"
         />
-      ) : result && result.items.length === 0 ? (
+      ) : filtered.length === 0 && liveQ ? (
         <EmptyState
           icon={Search}
           title="No matching voters"
@@ -148,19 +172,19 @@ export function VoterSearch() {
         <>
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <span>
-              {result?.items.length ?? 0}{" "}
-              {debouncedQ
-                ? `result${(result?.items.length ?? 0) === 1 ? "" : "s"} for “${debouncedQ}”`
-                : `voter${(result?.items.length ?? 0) === 1 ? "" : "s"}`}
+              {filtered.length}{" "}
+              {liveQ
+                ? `result${filtered.length === 1 ? "" : "s"} for “${liveQ}”`
+                : `voter${filtered.length === 1 ? "" : "s"}`}
             </span>
-            {isPending ? (
+            {loadingPool ? (
               <span className="text-xs text-muted-foreground/70">updating…</span>
             ) : null}
           </div>
           <div
-            className={`grid gap-3 sm:grid-cols-2 ${isPending ? "opacity-80" : ""}`}
+            className={`grid gap-3 sm:grid-cols-2 ${loadingPool ? "opacity-80" : ""}`}
           >
-            {result?.items.map((voter) => (
+            {filtered.map((voter) => (
               <VoterCard key={voter.id} voter={voter} />
             ))}
           </div>
