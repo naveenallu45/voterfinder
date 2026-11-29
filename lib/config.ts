@@ -63,7 +63,16 @@ export const config = {
     return envOptional("SKIP_FACE_EMBEDDINGS", "false").toLowerCase() === "true";
   },
   get faceServiceUrl() {
-    return envOptional("FACE_SERVICE_URL", "http://127.0.0.1:8001");
+    const raw = envOptional("FACE_SERVICE_URL").trim();
+    if (raw) return raw;
+    // Local default only — Vercel / production must set FACE_SERVICE_URL (Fly HTTPS).
+    if (process.env.VERCEL || process.env.NODE_ENV === "production") {
+      return "";
+    }
+    return "http://127.0.0.1:8001";
+  },
+  get hasFaceServiceUrl() {
+    return Boolean(this.faceServiceUrl.trim());
   },
   get ocrLanguages() {
     return envOptional("OCR_LANGUAGES", "eng,tel");

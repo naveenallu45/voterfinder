@@ -6,6 +6,7 @@ import {
   Camera,
   FileUp,
   History,
+  LogIn,
   LogOut,
   Menu,
   Search,
@@ -13,12 +14,13 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils/cn";
 import { Button } from "@/components/ui/button";
 
-const nav = [
-  { href: "/", label: "Voter Finder", icon: Search },
+const publicNav = [{ href: "/", label: "Voter Finder", icon: Search }];
+
+const staffNav = [
   { href: "/photo-search", label: "Photo Search", icon: Camera },
   { href: "/import", label: "Import PDF", icon: FileUp },
   { href: "/import-history", label: "Import History", icon: History },
@@ -29,12 +31,30 @@ export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const [open, setOpen] = useState(false);
+  const [authed, setAuthed] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/auth/me")
+      .then((r) => {
+        if (!cancelled) setAuthed(r.ok);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthed(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function logout() {
     await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
+    setAuthed(false);
+    router.push("/");
     router.refresh();
   }
+
+  const nav = authed ? [...publicNav, ...staffNav] : publicNav;
 
   const content = (
     <div className="flex h-full flex-col">
@@ -45,7 +65,9 @@ export function Sidebar() {
           </div>
           <div>
             <p className="text-sm font-semibold tracking-tight">Voter Finder</p>
-            <p className="text-xs text-muted-foreground">Private electoral search</p>
+            <p className="text-xs text-muted-foreground">
+              {authed ? "Staff workspace" : "Electoral search"}
+            </p>
           </div>
         </div>
       </div>
@@ -77,10 +99,24 @@ export function Sidebar() {
       </nav>
 
       <div className="border-t border-border p-3">
-        <Button variant="ghost" className="w-full justify-start" onClick={logout}>
-          <LogOut className="h-4 w-4" />
-          Sign out
-        </Button>
+        {authed ? (
+          <Button variant="ghost" className="w-full justify-start" onClick={logout}>
+            <LogOut className="h-4 w-4" />
+            Sign out
+          </Button>
+        ) : (
+          <Button
+            variant="ghost"
+            className="w-full justify-start"
+            onClick={() => {
+              setOpen(false);
+              router.push("/login");
+            }}
+          >
+            <LogIn className="h-4 w-4" />
+            Sign in
+          </Button>
+        )}
       </div>
     </div>
   );

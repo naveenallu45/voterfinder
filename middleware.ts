@@ -3,12 +3,25 @@ import { jwtVerify } from "jose";
 
 const SESSION_COOKIE = "vf_session";
 
-const PUBLIC_PATHS = ["/login", "/api/auth/login", "/api/auth/logout"];
+const PUBLIC_PATHS = [
+  "/login",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/api/auth/me",
+];
 
 function isPublic(pathname: string): boolean {
   if (PUBLIC_PATHS.includes(pathname)) return true;
   if (pathname.startsWith("/_next")) return true;
   if (pathname === "/favicon.ico") return true;
+
+  // Voter Finder search + detail — no login required
+  if (pathname === "/" || pathname.startsWith("/voters/")) return true;
+  if (pathname === "/api/voters" || pathname.startsWith("/api/voters/")) return true;
+  if (pathname === "/api/wards") return true;
+  // Photos on voter cards / profiles
+  if (pathname.startsWith("/api/images/voters/")) return true;
+
   return false;
 }
 

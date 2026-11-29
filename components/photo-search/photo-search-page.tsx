@@ -105,18 +105,20 @@ export function PhotoSearchPage() {
                       </div>
                     )}
                   </div>
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="truncate font-semibold">
+                      <p className="truncate text-base font-semibold capitalize">
+                        <span className="font-medium text-muted-foreground">Name: </span>
                         {m.name || "Unnamed voter"}
-                      </h3>
+                      </p>
                       <Badge tone={m.confident === false ? "warning" : "info"}>
                         {formatSimilarity(m.similarity)}
                         {m.confident === false ? " possible" : " match"}
                       </Badge>
                     </div>
-                    <p className="mt-1 text-sm text-muted-foreground">
-                      {m.voterId || "No voter ID"}
+                    <p className="truncate text-sm text-muted-foreground">
+                      <span className="font-medium">Voter ID: </span>
+                      {m.voterId || "—"}
                     </p>
                     <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                       {m.wardNumber ? <span>Ward {m.wardNumber}</span> : null}

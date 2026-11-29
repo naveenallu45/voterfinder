@@ -41,6 +41,17 @@ logger = logging.getLogger("import_pipeline")
 _running_jobs: set[str] = set()
 _lock = threading.Lock()
 _thread_local = threading.local()
+# One PDF import at a time — parallel imports race on the same EPICs and scramble photos.
+_active_import_job: Optional[str] = None
+
+
+def _sanitize_db_str(value: Optional[str], max_len: int = 500) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.replace("\x00", "").replace("\ufeff", "").strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
 
 
 def _import_workers(kind: str, default: int) -> int:
@@ -186,7 +197,8 @@ def _process_and_store_photo(
         return out
 
     try:
-        result = generate_embedding(display)
+        # Embed from full decoded frame (not recompressed JPEG) for max accuracy.
+        result = generate_embedding(img)
         fc = result.get("face_count", 0)
         if fc == 1 and result.get("embedding") is not None and result.get("face_112") is not None:
             face_png = encode_png(result["face_112"])
@@ -224,17 +236,28 @@ def _upsert_voter(
     embedding: Optional[list[float]],
 ) -> tuple[str, str]:
     """Insert or update by voterId when present. Returns (voter id, action)."""
-    voter_id = extracted.voter_id
+    voter_id = _sanitize_db_str(extracted.voter_id, 32)
+    name = _sanitize_db_str(extracted.name, 200)
+    relative_name = _sanitize_db_str(extracted.relative_name, 200)
+    house_number = _sanitize_db_str(extracted.house_number, 64)
+    part_number = _sanitize_db_str(extracted.part_number, 32)
+    serial_number = _sanitize_db_str(extracted.serial_number, 32)
+    address = _sanitize_db_str(extracted.address, 500)
+    assembly = _sanitize_db_str(extracted.assembly_constituency, 200)
+    relation_type = _sanitize_db_str(extracted.relation_type, 32)
+    gender = _sanitize_db_str(extracted.gender, 32)
+    face_error = _sanitize_db_str(face_error, 500)
     now = _utcnow()
-    ward = _ensure_ward(conn, extracted.ward_number)
-    english_name = to_english_name(extracted.name)
-    english_relative = to_english_name(extracted.relative_name)
+    ward = _ensure_ward(conn, _sanitize_db_str(extracted.ward_number, 32))
+    english_name = to_english_name(name)
+    english_relative = to_english_name(relative_name)
     raw = json.dumps(
         {
-            "raw_text": (extracted.raw_text or "")[:4000],
+            "raw_text": _sanitize_db_str(extracted.raw_text, 4000) or "",
             "raw_data": extracted.raw_data or {},
             "english_name": english_name,
-        }
+        },
+        ensure_ascii=False,
     )
 
     with conn.cursor() as cur:
@@ -276,20 +299,20 @@ def _upsert_voter(
                 WHERE id = %s
                 """,
                 (
-                    extracted.name,
-                    _normalize_name(extracted.name),
+                    name,
+                    _normalize_name(name),
                     english_name,
-                    extracted.relative_name,
+                    relative_name,
                     english_relative,
-                    extracted.relation_type,
-                    extracted.house_number,
+                    relation_type,
+                    house_number,
                     extracted.age,
-                    extracted.gender,
+                    gender,
                     ward,
-                    extracted.part_number,
-                    extracted.serial_number,
-                    extracted.address,
-                    extracted.assembly_constituency,
+                    part_number,
+                    serial_number,
+                    address,
+                    assembly,
                     image_path,
                     image_path,
                     thumbnail_path,
@@ -326,20 +349,20 @@ def _upsert_voter(
                 (
                     vid,
                     voter_id,
-                    extracted.name,
-                    _normalize_name(extracted.name),
+                    name,
+                    _normalize_name(name),
                     english_name,
-                    extracted.relative_name,
+                    relative_name,
                     english_relative,
-                    extracted.relation_type,
-                    extracted.house_number,
+                    relation_type,
+                    house_number,
                     extracted.age,
-                    extracted.gender,
+                    gender,
                     ward,
-                    extracted.part_number,
-                    extracted.serial_number,
-                    extracted.address,
-                    extracted.assembly_constituency,
+                    part_number,
+                    serial_number,
+                    address,
+                    assembly,
                     image_path,
                     thumbnail_path,
                     face_image_path,
@@ -415,12 +438,31 @@ def run_import_job(
     2. Close before PDF extraction (can take minutes)
     3. Reconnect for progress pings and voter upserts
     """
+    global _active_import_job
     if neon_storage:
         configure_object_storage(neon_storage)
     with _lock:
         if job_id in _running_jobs:
             return
-        _running_jobs.add(job_id)
+        if _active_import_job and _active_import_job != job_id:
+            logger.warning(
+                "Rejecting import %s — another import already running (%s)",
+                job_id,
+                _active_import_job,
+            )
+            busy_job = _active_import_job
+        else:
+            busy_job = None
+            _running_jobs.add(job_id)
+            _active_import_job = job_id
+
+    if busy_job:
+        _mark_failed(
+            database_url,
+            job_id,
+            f"Another import is already running ({busy_job}). Wait for it to finish, then retry.",
+        )
+        return
 
     db = ReconnectingConnection(database_url)
     try:
@@ -767,6 +809,8 @@ def run_import_job(
             pass
         with _lock:
             _running_jobs.discard(job_id)
+            if _active_import_job == job_id:
+                _active_import_job = None
 
 
 def start_import_async(**kwargs: Any) -> None:

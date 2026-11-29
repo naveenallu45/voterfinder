@@ -45,6 +45,14 @@ async function faceFetch<T>(
   init?: RequestInit
 ): Promise<{ ok: true; data: T } | { ok: false; error: string; status: number }> {
   const base = config.faceServiceUrl.replace(/\/$/, "");
+  if (!base) {
+    return {
+      ok: false,
+      error:
+        "FACE_SERVICE_URL is not set. Deploy face-service (Fly) and set FACE_SERVICE_URL to its HTTPS URL (e.g. https://voterfinder-face.fly.dev) in Vercel env.",
+      status: 503,
+    };
+  }
   try {
     const res = await fetch(`${base}${path}`, {
       ...init,
@@ -62,9 +70,13 @@ async function faceFetch<T>(
     }
     return { ok: true, data: body as T };
   } catch (error) {
-    const message =
+    const raw =
       error instanceof Error ? error.message : "Face service unreachable";
-    return { ok: false, error: message, status: 503 };
+    const hint =
+      /127\.0\.0\.1|localhost/i.test(base)
+        ? ` Face service at ${base} is unreachable — start it locally (npm run face-service) or set FACE_SERVICE_URL to your Fly HTTPS URL for production.`
+        : ` Cannot reach FACE_SERVICE_URL (${base}). Check the face-service is deployed and healthy.`;
+    return { ok: false, error: `${raw}.${hint}`, status: 503 };
   }
 }
 

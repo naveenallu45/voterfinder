@@ -212,30 +212,43 @@ def extract_embedded_images(doc: fitz.Document, page: fitz.Page) -> list[dict[st
     return candidates
 
 
+def _epic_from_chunk(chunk: str) -> Optional[str]:
+    """EPIC is at the end of AP SEC cards — prefer the last match in the chunk."""
+    matches = list(EPIC_RE.finditer(chunk or ""))
+    if not matches:
+        matches = list(EPIC_RE_LOOSE.finditer(chunk or ""))
+    if not matches:
+        return None
+    return matches[-1].group(1).upper()
+
+
 def _text_chunk_anchor(page: fitz.Page, chunk: str, fallback_index: int) -> tuple[float, float]:
     """Locate a text chunk on the page (prefer EPIC id) for photo pairing."""
-    epic = EPIC_RE.search(chunk) or EPIC_RE_LOOSE.search(chunk)
+    epic = _epic_from_chunk(chunk)
     if epic:
         try:
-            hits = page.search_for(epic.group(1))
+            hits = page.search_for(epic)
             if hits:
-                r = hits[0]
-                return float(r.y0), float(r.x0)
+                # Last hit is safest if the id somehow repeats; usually one.
+                r = hits[-1]
+                return float(r.y0 + r.y1) / 2.0, float(r.x0)
         except Exception:  # noqa: BLE001
             pass
-    # Try first non-empty line
     for line in chunk.splitlines():
         line = line.strip()
-        if len(line) >= 4:
+        if len(line) >= 4 and not re.match(r"^[A-Z]{2,5}\d{4,10}$", line):
             try:
                 hits = page.search_for(line[:40])
                 if hits:
                     r = hits[0]
-                    return float(r.y0), float(r.x0)
+                    return float(r.y0 + r.y1) / 2.0, float(r.x0)
             except Exception:  # noqa: BLE001
                 break
-    # Stable fallback so order still roughly follows chunk index
     return float(fallback_index * 1000), 0.0
+
+
+def _reading_order_key(y: float, x: float, row_bin: float = 18.0) -> tuple[float, float]:
+    return (round(y / row_bin), x)
 
 
 def _pair_photos_to_chunks(
@@ -246,28 +259,53 @@ def _pair_photos_to_chunks(
     """
     Assign each voter text chunk its own card photo.
 
-    Electoral-roll cards put the portrait to the RIGHT of the EPIC/text block
-    on the same row. Never greedy-fill empty slots from leftover photos — that
-    steals a neighbor's face when one image was filtered out.
+    Production strategy for AP SEC 3×N grids:
+    1. When EPIC-bearing cards and portrait count match (±0), zip by reading order
+       (top→bottom, left→right). This avoids nearest-neighbor stealing across columns.
+    2. Otherwise fall back to same-row / photo-to-the-right spatial matching.
+    Never greedy-fill leftovers — wrong neighbor faces are worse than missing photos.
     """
     if not chunks:
         return []
     if not images:
         return [None] * len(chunks)
 
-    anchors = [_text_chunk_anchor(page, chunk, i) for i, chunk in enumerate(chunks)]
-    # Sort chunk indices by reading order
-    order = sorted(range(len(chunks)), key=lambda i: (round(anchors[i][0] / 20.0), anchors[i][1]))
-
-    unused = list(range(len(images)))
-    assigned: list[Optional[bytes]] = [None] * len(chunks)
     page_h = float(page.rect.height or 1)
     page_w = float(page.rect.width or 1)
-    # Same-row tolerance ~ one card height on a typical 3×N roll
-    max_row_delta = page_h * 0.12
-    max_dist = page_h * 0.22
+    anchors = [_text_chunk_anchor(page, chunk, i) for i, chunk in enumerate(chunks)]
+    epic_idxs = [i for i, ch in enumerate(chunks) if _epic_from_chunk(ch)]
+    assigned: list[Optional[bytes]] = [None] * len(chunks)
+
+    # --- Fast path: regular grid (typical full page = 27 cards / 27 photos) ---
+    if epic_idxs and abs(len(epic_idxs) - len(images)) <= 0:
+        epic_order = sorted(
+            epic_idxs, key=lambda i: _reading_order_key(anchors[i][0], anchors[i][1])
+        )
+        img_order = sorted(
+            range(len(images)),
+            key=lambda j: _reading_order_key(images[j]["cy"], images[j]["cx"]),
+        )
+        # Sanity: median |dy| between paired epic/photo should stay on-card
+        dys = [
+            abs(anchors[ci][0] - images[ij]["cy"])
+            for ci, ij in zip(epic_order, img_order)
+        ]
+        dys.sort()
+        median_dy = dys[len(dys) // 2] if dys else 999.0
+        if median_dy <= page_h * 0.08:
+            for ci, ij in zip(epic_order, img_order):
+                assigned[ci] = images[ij]["data"]
+            return assigned
+
+    # --- Spatial fallback ---
+    order = sorted(range(len(chunks)), key=lambda i: _reading_order_key(anchors[i][0], anchors[i][1]))
+    unused = list(range(len(images)))
+    max_row_delta = page_h * 0.10
+    max_dist = page_h * 0.20
 
     for ci in order:
+        if not _epic_from_chunk(chunks[ci]):
+            continue
         ay, ax = anchors[ci]
         if not unused:
             break
@@ -277,25 +315,22 @@ def _pair_photos_to_chunks(
             img = images[j]
             dy = abs(img["cy"] - ay)
             dx = img["cx"] - ax
-            # Prefer photos to the right of the text (card layout)
-            right_bonus = 0.0 if dx >= -page_w * 0.02 else page_w * 0.15
-            # Softly prefer same-row matches
-            row_penalty = 0.0 if dy <= max_row_delta else (dy - max_row_delta) * 4.0
-            score = dy * 3.0 + abs(dx) + right_bonus + row_penalty
+            # Same card: portrait sits to the right of the EPIC/text block
+            if dx < -page_w * 0.05:
+                continue
+            if dy > max_row_delta * 1.6:
+                continue
+            right_bonus = 0.0 if dx >= 0 else page_w * 0.08
+            row_penalty = 0.0 if dy <= max_row_delta else (dy - max_row_delta) * 5.0
+            score = dy * 4.0 + abs(dx) * 0.35 + right_bonus + row_penalty
             if best_score is None or score < best_score:
                 best_score = score
                 best_j = j
-        if best_j is None or best_score is None:
+        if best_j is None or best_score is None or best_score > max_dist:
             continue
-        img = images[best_j]
-        dy = abs(img["cy"] - ay)
-        # Reject cross-row / far pairings — leave photo unset rather than steal
-        if dy > max_row_delta * 1.8 or best_score > max_dist:
-            continue
-        assigned[ci] = img["data"]
+        assigned[ci] = images[best_j]["data"]
         unused.remove(best_j)
 
-    # Do NOT assign leftover photos to empty chunks — that caused wrong-neighbor faces.
     return assigned
 
 
@@ -333,17 +368,48 @@ PART_RE = re.compile(
     re.IGNORECASE,
 )
 SERIAL_RE = re.compile(
-    r"(?:Sl\.?\s*No\.?|Serial|క్రమ\s*సంఖ్య|గ్రా\.?\s*పం\.?\s*ఓ\.?\s*జా\.?\s*వ\.?\s*సం\.?)"
-    r"\s*[:\-–]?\s*([0-9]{1,5})",
-    re.IGNORECASE,
+    r"(?:Sl\.?\s*No\.?|Serial|క్రమ\s*సంఖ్య|"
+    r"గ్రా[ాా]?\s*\.?\s*పం\.?\s*ఓ\.?\s*జా\.?\s*వ\.?\s*సం\.?)"
+    r"[\s.:\-–]*([0-9]{1,5})",
+    re.IGNORECASE | re.DOTALL,
 )
+# Relation labels — include OCR/font-corrupt forms (తంऴడి, భరफ, Devanagari mix-ins).
+_RELATION_LABEL = (
+    r"(?:Father'?s?\s*Name|Mother'?s?\s*Name|Husband'?s?\s*Name|Other'?s?\s*Name|"
+    r"తం[\u0C00-\u0C7F\u0900-\u097F]{0,6}\s*పేరు|"  # తండ్రి పేరు / తంऴడి పేరు
+    r"తల్లి\s*పేరు|భర[\u0C00-\u0C7F\u0900-\u097F]{0,4}\s*పేరు|"  # భర్త / భరफ పేరు
+    r"తండ్రి+|తల్లి|భర్త)"
+)
+_NEXT_FIELD = (
+    rf"(?:Father|Mother|Husband|Other|Age|Gender|Sex|House|Ward|Part|"
+    rf"తం|తల్లి|భర|వయసు|వయస్సు|లింగ|ఇంటి|ఓటరు\s*ఐడి|గ్రా|"
+    rf"{_RELATION_LABEL})"
+)
+# Do NOT match bare పేరు — that steals "తండ్రి పేరు" / "భర్త పేరు".
 NAME_RE = re.compile(
-    r"(?:Elector'?s?\s*Name|ఓటరు\s*పేరు|Name|పేరు)\s*[:\-–]?\s*(.+)",
-    re.IGNORECASE,
+    rf"(?:Elector'?s?\s*Name|ఓటరు\s*పేరు)\s*[:\-–]?\s*(.+?)"
+    rf"(?=\n\s*{_NEXT_FIELD}|\s+{_RELATION_LABEL}|\Z)",
+    re.IGNORECASE | re.DOTALL,
 )
 RELATIVE_RE = re.compile(
-    r"(?:Father'?s?\s*Name|Mother'?s?\s*Name|Husband'?s?\s*Name|Other'?s?\s*Name|"
-    r"తండ్రి+|తల్లి|భర్త)\s*(?:పేరు|Name)?\s*[:\-–]?\s*(.+)",
+    rf"(?:Father'?s?\s*Name|Mother'?s?\s*Name|Husband'?s?\s*Name|Other'?s?\s*Name|"
+    rf"తం[\u0C00-\u0C7F\u0900-\u097F]{{0,6}}\s*పేరు|"
+    rf"తల్లి\s*పేరు|భర[\u0C00-\u0C7F\u0900-\u097F]{{0,4}}\s*పేరు|"
+    rf"తండ్రి+|తల్లి|భర్త)\s*(?:పేరు|Name)?\s*[:\-–]?\s*(.+?)"
+    rf"(?=\n\s*{_NEXT_FIELD}|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+# Split mashed "name + father/husband label + relative" blobs (import + repair).
+_NAME_LABEL_CUT = re.compile(
+    rf"(?:"
+    rf"\s*(?:{_RELATION_LABEL})\s*|"
+    rf"\s+తం[\u0C00-\u0C7F\u0900-\u097F]{{0,8}}\s*పేరు\s*|"
+    rf"\s+భర[\u0C00-\u0C7F\u0900-\u097F]{{0,6}}\s*పేరు\s*"
+    rf")",
+    re.IGNORECASE,
+)
+_EN_LABEL_CUT = re.compile(
+    r"\s+(?:tamdi|tandri|thandri|thandi|bhara|bhartha|bharta)\s+(?:peru\s+)?",
     re.IGNORECASE,
 )
 GENDER_RE = re.compile(
@@ -353,12 +419,68 @@ GENDER_RE = re.compile(
 )
 
 
+def _clean_text(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.replace("\x00", "").replace("\ufeff", "")
+    # Drop Devanagari / odd script mix-ins from broken PDF fonts ("Hindi" glyphs).
+    cleaned = re.sub(r"[\u0900-\u097F]+", "", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned or None
+
+
+def split_name_and_relative(
+    blob: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Split a mashed 'person + father/husband label + relative' string.
+    Returns (name, relative_name, relation_type).
+    """
+    if not blob:
+        return None, None, None
+    text = _clean_text(blob) or ""
+    if not text:
+        return None, None, None
+
+    rel_type: Optional[str] = None
+    low = text.lower()
+    if re.search(r"భర|husband|bhara|bhartha", text, re.I):
+        rel_type = "Husband"
+    elif re.search(r"తల్లి|mother", text, re.I):
+        rel_type = "Mother"
+    elif re.search(r"తం|father|tamdi|tandri", text, re.I):
+        rel_type = "Father"
+
+    parts = _NAME_LABEL_CUT.split(text, maxsplit=1)
+    if len(parts) < 2:
+        # English mashed forms: "appala allu tamdi peru ramayya"
+        parts = _EN_LABEL_CUT.split(text, maxsplit=1)
+        if len(parts) == 2:
+            if not rel_type:
+                rel_type = "Father"
+            name = _clean_text(parts[0])
+            rel = _clean_text(re.sub(r"^(?:peru\s+)", "", parts[1], flags=re.I))
+            return name, rel, rel_type
+        return _clean_text(text), None, None
+
+    name = _clean_text(parts[0])
+    rel = _clean_text(parts[1])
+    # Relative side may still start with "పేరు :" residue
+    if rel:
+        rel = re.sub(r"^(?:పేరు|Name)\s*[:\-–]?\s*", "", rel, flags=re.I).strip()
+        rel = _clean_text(rel)
+    return name, rel, rel_type
+
+
 def parse_voter_fields(text: str, page_number: int, ward_hint: Optional[str] = None) -> dict[str, Any]:
+    # PDF text sometimes embeds NUL bytes which break Postgres string literals.
+    text = _clean_text(text) or ""
     fields: dict[str, Any] = {"page_number": page_number, "raw_text_snippet": text[:2000]}
 
-    epic = EPIC_RE.search(text) or EPIC_RE_LOOSE.search(text)
+    epic = _epic_from_chunk(text)
     if epic:
-        fields["voter_id"] = epic.group(1).upper()
+        fields["voter_id"] = epic
 
     m = AGE_RE.search(text)
     if m:
@@ -369,16 +491,16 @@ def parse_voter_fields(text: str, page_number: int, ward_hint: Optional[str] = N
     m = GENDER_RE.search(text)
     if m:
         g = re.sub(r"\s+", "", m.group(1).lower())
-        if g in ("m", "male", "పు"):
+        if g in ("m", "male", "పు") or g.startswith("పు"):
             fields["gender"] = "Male"
-        elif g in ("f", "female", "స్త్రీ", "మహిళ"):
+        elif g in ("f", "female", "స్త్రీ", "మహిళ") or "త్రీ" in g or "మహిళ" in g:
             fields["gender"] = "Female"
         else:
             fields["gender"] = m.group(1).strip()
 
     m = HOUSE_RE.search(text)
     if m:
-        fields["house_number"] = m.group(1).strip()
+        fields["house_number"] = _clean_text(m.group(1))
 
     m = WARD_RE.search(text)
     if m:
@@ -394,45 +516,99 @@ def parse_voter_fields(text: str, page_number: int, ward_hint: Optional[str] = N
     if m:
         fields["serial_number"] = m.group(1).strip()
 
+    def _field_value(raw: str) -> str:
+        """Join continued name lines until the next labeled field."""
+        lines: list[str] = []
+        for line in raw.splitlines():
+            s = line.strip().strip(":").strip()
+            if not s:
+                if lines:
+                    break
+                continue
+            if re.match(rf"^(?:{_NEXT_FIELD})", s, re.IGNORECASE):
+                break
+            if re.fullmatch(r"[\d\W_]+", s):
+                continue
+            # Cut mid-line if a relation label leaked into the same line
+            cut = _NAME_LABEL_CUT.split(s, maxsplit=1)[0].strip()
+            if not cut:
+                break
+            lines.append(cut)
+            if _NAME_LABEL_CUT.search(s):
+                break
+            if len(lines) >= 3:
+                break
+        joined = _clean_text(" ".join(lines)) or ""
+        # Final guard: never keep "name + father name …" blobs
+        joined = _NAME_LABEL_CUT.split(joined, maxsplit=1)[0].strip()
+        return joined
+
     m = NAME_RE.search(text)
     if m:
-        name = m.group(1).strip().split("\n")[0].strip()
+        name = _field_value(m.group(1))
         if 1 < len(name) < 120:
             fields["name"] = name
 
     m = RELATIVE_RE.search(text)
     if m:
-        rel = m.group(1).strip().split("\n")[0].strip()
+        rel = _field_value(m.group(1))
         if 1 < len(rel) < 120:
             fields["relative_name"] = rel
             low = m.group(0).lower()
-            if "father" in low or "తండ్రి" in low:
+            if "father" in low or "తం" in m.group(0):
                 fields["relation_type"] = "Father"
             elif "mother" in low or "తల్లి" in low:
                 fields["relation_type"] = "Mother"
-            elif "husband" in low or "భర్త" in low:
+            elif "husband" in low or "భర" in m.group(0):
                 fields["relation_type"] = "Husband"
             else:
                 fields["relation_type"] = "Other"
+
+    # Safety: if name still contains a relation label, split it.
+    if fields.get("name") and (
+        _NAME_LABEL_CUT.search(fields["name"]) or _EN_LABEL_CUT.search(fields["name"])
+    ):
+        n, r, rt = split_name_and_relative(fields["name"])
+        if n:
+            fields["name"] = n
+        if r and not fields.get("relative_name"):
+            fields["relative_name"] = r
+        if rt and not fields.get("relation_type"):
+            fields["relation_type"] = rt
 
     return fields
 
 
 def split_page_into_record_texts(text: str) -> list[str]:
     """
-    Heuristic split of a page into voter record text blocks.
-    Tunable: EPIC IDs often delimit records.
+    Split a page into one text block per voter card.
+
+    AP SEC rolls put the EPIC at the *end* of each card (after name/age/house).
+    Splitting *before* the EPIC incorrectly pairs the previous ID with the next
+    person's name — every detail/photo looks mismatched. Split *after* each EPIC
+    so name fields stay with their own ID.
     """
     if not text.strip():
         return []
 
-    # Split before each EPIC-like ID occurrence
-    parts = re.split(r"(?=(?:^|\n).{0,40}\b[A-Z]{3}[0-9]{7}\b)", text)
-    chunks = [p.strip() for p in parts if p and p.strip()]
-    if len(chunks) <= 1:
-        # Fallback: split by blank lines
-        chunks = [c.strip() for c in re.split(r"\n\s*\n", text) if c.strip()]
-    return chunks
+    # Prefer strict EPIC (3 letters + 7 digits); fall back to loose if needed.
+    matches = list(EPIC_RE.finditer(text))
+    if len(matches) < 2:
+        matches = list(EPIC_RE_LOOSE.finditer(text))
+
+    if matches:
+        chunks: list[str] = []
+        prev = 0
+        for m in matches:
+            chunk = text[prev : m.end()].strip()
+            prev = m.end()
+            if chunk:
+                chunks.append(chunk)
+        # Page footer after the last EPIC is not a voter card.
+        return chunks
+
+    # Fallback: split by blank lines
+    return [c.strip() for c in re.split(r"\n\s*\n", text) if c.strip()]
 
 
 def detect_ward_from_text(text: str) -> Optional[str]:
@@ -458,65 +634,53 @@ def _voters_from_page(
     ward_hint: Optional[str],
 ) -> tuple[list[ExtractedVoter], Optional[str]]:
     text_info = extract_page_text(page)
-    text = text_info["text"]
+    text = _clean_text(text_info["text"]) or ""
     page_ward = detect_ward_from_text(text) or ward_hint
     images = extract_embedded_images(doc, page)
     chunks = split_page_into_record_texts(text)
     voters: list[ExtractedVoter] = []
 
-    if not chunks and images:
-        for i, img in enumerate(images):
-            voters.append(
-                ExtractedVoter(
-                    page_number=page_number,
-                    ward_number=page_ward,
-                    photo_bytes=img["data"],
-                    raw_text="",
-                    raw_data={"note": "photo_only_stub", "image_index": i},
-                )
-            )
+    # Production: never invent photo-only stub voters (wrong faces cascade).
+    if not chunks:
         return voters, page_ward
 
     photos = _pair_photos_to_chunks(page, chunks, images)
+    paired = sum(1 for p in photos if p)
 
     for i, chunk in enumerate(chunks):
         fields = parse_voter_fields(chunk, page_number, page_ward)
         photo = photos[i] if i < len(photos) else None
-        if not any(
-            [
-                fields.get("voter_id"),
-                fields.get("name"),
-                fields.get("house_number"),
-                photo,
-            ]
-        ):
+        voter_id = fields.get("voter_id")
+        # Require an EPIC — header/footer fragments must not become voters.
+        if not voter_id:
             continue
         voters.append(
             ExtractedVoter(
-                name=fields.get("name"),
-                voter_id=fields.get("voter_id"),
-                relative_name=fields.get("relative_name"),
+                name=_clean_text(fields.get("name")),
+                voter_id=voter_id,
+                relative_name=_clean_text(fields.get("relative_name")),
                 relation_type=fields.get("relation_type"),
-                house_number=fields.get("house_number"),
+                house_number=_clean_text(fields.get("house_number")),
                 age=fields.get("age"),
                 gender=fields.get("gender"),
-                ward_number=fields.get("ward_number") or page_ward,
-                part_number=fields.get("part_number"),
-                serial_number=fields.get("serial_number"),
-                address=fields.get("address"),
-                assembly_constituency=fields.get("assembly_constituency"),
+                ward_number=_clean_text(fields.get("ward_number") or page_ward),
+                part_number=_clean_text(fields.get("part_number")),
+                serial_number=_clean_text(fields.get("serial_number")),
+                address=_clean_text(fields.get("address")),
+                assembly_constituency=_clean_text(fields.get("assembly_constituency")),
                 page_number=page_number,
                 photo_bytes=photo,
-                raw_text=chunk[:4000],
+                raw_text=(chunk or "")[:4000],
                 raw_data={
                     "fields": fields,
                     "used_ocr": text_info.get("used_ocr"),
+                    "photo_paired": photo is not None,
+                    "page_photos": len(images),
+                    "page_paired": paired,
                 },
             )
         )
 
-    # Do not create photo-only stub voters from leftover images — that used to
-    # cascade into neighbor-face mismatches when slots were greedily filled.
     return voters, page_ward
 
 

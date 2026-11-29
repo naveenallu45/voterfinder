@@ -111,7 +111,12 @@ export async function GET() {
         threshold: config.faceMatchThreshold,
         embedDuringImport: !config.skipFaceEmbeddings,
         serviceStatus: health?.status ?? "unavailable",
-        serviceUrl: config.faceServiceUrl,
+        serviceUrl: config.faceServiceUrl || null,
+        note: faceOk
+          ? undefined
+          : config.hasFaceServiceUrl
+            ? "Face service unreachable — check FACE_SERVICE_URL and that face-service is running."
+            : "Set FACE_SERVICE_URL to your Fly face-service HTTPS URL (required for photo search on Vercel).",
       },
       ocr: {
         available: ocrAvailable,

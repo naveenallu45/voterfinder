@@ -6,9 +6,6 @@ import { fail, notFound, unauthorized } from "@/lib/utils/api-response";
 type Params = { params: Promise<{ path: string[] }> };
 
 export async function GET(_request: NextRequest, { params }: Params) {
-  const auth = await requireSession();
-  if ("response" in auth) return unauthorized();
-
   const { path: parts } = await params;
   if (!parts?.length) return fail("Missing image path");
 
@@ -19,6 +16,12 @@ export async function GET(_request: NextRequest, { params }: Params) {
     !storageKey.startsWith("temp/search/")
   ) {
     return fail("Forbidden path", 403);
+  }
+
+  // Voter photos are public (search page); temp search uploads still need login
+  if (storageKey.startsWith("temp/search/")) {
+    const auth = await requireSession();
+    if ("response" in auth) return unauthorized();
   }
 
   try {

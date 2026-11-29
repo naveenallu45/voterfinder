@@ -69,6 +69,7 @@ export async function searchSimilarEmbeddings(
       id: string;
       voterId: string | null;
       name: string | null;
+      englishName: string | null;
       wardNumber: string | null;
       houseNumber: string | null;
       age: number | null;
@@ -82,6 +83,7 @@ export async function searchSimilarEmbeddings(
       id,
       "voterId",
       name,
+      "englishName",
       "wardNumber",
       "houseNumber",
       age,
@@ -101,7 +103,8 @@ export async function searchSimilarEmbeddings(
     .map((row) => ({
       id: row.id,
       voterId: row.voterId,
-      name: row.name,
+      // UI is English-first (AP rolls are Telugu, not Hindi)
+      name: row.englishName || row.name,
       wardNumber: row.wardNumber,
       houseNumber: row.houseNumber,
       age: row.age,

@@ -108,16 +108,20 @@ def l2_normalize(embedding: list[float] | np.ndarray) -> list[float]:
     return [float(x) for x in (vec / norm)]
 
 
-def preprocess_for_face(image_bgr: np.ndarray) -> np.ndarray:
-    """Upscale tiny electoral-roll crops only. No CLAHE — ArcFace was trained on natural images."""
+def preprocess_for_face(image_bgr: np.ndarray, min_long_side: int = 800) -> np.ndarray:
+    """
+    Upscale tiny electoral-roll crops for RetinaFace.
+    No CLAHE / histogram tricks — ArcFace was trained on natural images.
+    """
     img = image_bgr
     h, w = img.shape[:2]
     longest = max(h, w)
-    if longest < 640:
-        scale = 640.0 / longest
+    target = max(160, int(min_long_side))
+    if longest < target:
+        scale = target / float(longest)
         img = cv2.resize(
             img,
-            (int(w * scale), int(h * scale)),
+            (max(1, int(w * scale)), max(1, int(h * scale))),
             interpolation=cv2.INTER_CUBIC,
         )
     return img
@@ -163,9 +167,8 @@ def _crop_aligned_112_from_bbox(image_bgr: np.ndarray, bbox: np.ndarray, pad: fl
     return cv2.resize(crop, (FACE_SIZE, FACE_SIZE), interpolation=cv2.INTER_AREA)
 
 
-def _insight_faces(image_bgr: np.ndarray) -> list[dict[str, Any]]:
+def _insight_faces_on(img: np.ndarray, min_confidence: float) -> list[dict[str, Any]]:
     app = _get_insight_app()
-    img = preprocess_for_face(image_bgr)
     faces = app.get(img) or []
     out: list[dict[str, Any]] = []
     for face in faces:
@@ -177,7 +180,7 @@ def _insight_faces(image_bgr: np.ndarray) -> list[dict[str, Any]]:
         w, h = max(0, x2 - x1), max(0, y2 - y1)
         if w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
             continue
-        if score < MIN_FACE_CONFIDENCE:
+        if score < min_confidence:
             continue
         emb = getattr(face, "normed_embedding", None)
         if emb is None:
@@ -213,6 +216,22 @@ def _insight_faces(image_bgr: np.ndarray) -> list[dict[str, Any]]:
         )
     out.sort(key=lambda f: f["area"], reverse=True)
     return out
+
+
+def _insight_faces(image_bgr: np.ndarray) -> list[dict[str, Any]]:
+    """
+    Accuracy path for tiny roll portraits: try larger upscales, then a slightly
+    softer detector floor, before giving up (false miss < false match).
+    """
+    for min_long in (800, 1120, 1600):
+        img = preprocess_for_face(image_bgr, min_long_side=min_long)
+        found = _insight_faces_on(img, MIN_FACE_CONFIDENCE)
+        if found:
+            return found
+    # Last chance: softer confidence on the largest upscale
+    soft = max(0.20, MIN_FACE_CONFIDENCE - 0.12)
+    img = preprocess_for_face(image_bgr, min_long_side=1600)
+    return _insight_faces_on(img, soft)
 
 
 def _face_float_to_bgr(face_rgb: np.ndarray) -> np.ndarray:

@@ -85,12 +85,43 @@ def has_telugu(text: str) -> bool:
     return bool(_TELUGU_RE.search(text or ""))
 
 
+# Roll labels that must never appear inside a person's englishName.
+_LABEL_WORDS = re.compile(
+    r"\b("
+    r"tamdi|tandri|thandri|thandi|tandriperu|peru|"
+    r"father|mother|husband|wife|other|"
+    r"bhartha|bharta|bharta|sreeperu|sriperu"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Cut Telugu name before relation labels if they leaked into the string.
+_TELUGU_LABEL_CUT = re.compile(
+    r"(?:తండ్రి+\s*పేరు|తల్లి\s*పేరు|భర్త\s*పేరు|తండ్రి+|తల్లి|భర్త|"
+    r"Father'?s?\s*Name|Mother'?s?\s*Name|Husband'?s?\s*Name)",
+    re.IGNORECASE,
+)
+
+
+def _strip_person_name(text: str) -> str:
+    text = _TELUGU_LABEL_CUT.split(text, maxsplit=1)[0]
+    return text.strip(" :-\n\t")
+
+
 def _polish(name: str) -> str:
     name = re.sub(r"\s+", " ", name).strip().lower()
+    name = _LABEL_WORDS.sub(" ", name)
+    name = re.sub(r"\s+", " ", name).strip()
     name = re.sub(r"([aeiou])\1{2,}", r"\1\1", name)
     name = re.sub(r"\b(sree|sri|shri)\b", "sri", name)
     name = re.sub(r"\b(raavu|raav)\b", "rao", name)
     name = re.sub(r"\b(muurti|moorti)\b", "murti", name)
+    # Common AP surname spellings
+    name = re.sub(r"\ballu\b", "allu", name)
+    name = re.sub(r"\balu\b", "allu", name)
+    name = re.sub(r"\bappala\b", "appala", name)
+    name = re.sub(r"\bsatyanaaraayana\b", "satyanarayana", name)
+    name = re.sub(r"\bsatanarayana\b", "satyanarayana", name)
     return name
 
 
@@ -98,6 +129,7 @@ def to_english_name(input_text: Optional[str]) -> Optional[str]:
     if not input_text:
         return None
     text = unicodedata.normalize("NFKC", input_text).strip()
+    text = _strip_person_name(text)
     if not text:
         return None
 
@@ -152,12 +184,12 @@ def to_english_name(input_text: Optional[str]) -> Optional[str]:
         if ch in _MATRAS or ch == _VIRAMA:
             i += 1
             continue
-        if re.match(r"[A-Za-z0-9]", ch):
+        if re.match(r"[A-Za-z]", ch):
             out.append(ch.lower())
             i += 1
             continue
-        if "\u0C66" <= ch <= "\u0C6F":
-            out.append(str(ord(ch) - 0x0C66))
+        # Skip Telugu digits / OCR junk — never bake "3" into names (అలు౩)
+        if "\u0C66" <= ch <= "\u0C6F" or re.match(r"[0-9]", ch):
             i += 1
             continue
         i += 1

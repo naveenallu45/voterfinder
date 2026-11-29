@@ -87,26 +87,42 @@ export function hasLatinLetters(text: string): boolean {
   return /[A-Za-z]/.test(text);
 }
 
+const LABEL_WORDS =
+  /\b(tamdi|tandri|thandri|thandi|tandriperu|peru|father|mother|husband|wife|other|bhartha|bharta)\b/gi;
+
+const TELUGU_LABEL_CUT =
+  /(?:తండ్రి+\s*పేరు|తల్లి\s*పేరు|భర్త\s*పేరు|తండ్రి+|తల్లి|భర్త|Father'?s?\s*Name|Mother'?s?\s*Name|Husband'?s?\s*Name)/i;
+
+function stripPersonName(text: string): string {
+  return text.split(TELUGU_LABEL_CUT)[0]?.trim() ?? "";
+}
+
 function polishEnglish(name: string): string {
   return name
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase()
+    .replace(LABEL_WORDS, " ")
+    .replace(/\s+/g, " ")
+    .trim()
     .replace(/([aeiou])\1{2,}/g, "$1$1")
     .replace(/\b(sree|sri|shri)\b/g, "sri")
     .replace(/\b(raavu|raav)\b/g, "rao")
-    .replace(/\b(muurti|moorti)\b/g, "murti");
+    .replace(/\b(muurti|moorti)\b/g, "murti")
+    .replace(/\b(alu|allu)\b/g, "allu")
+    .replace(/\bsatanarayana\b/g, "satyanarayana");
 }
 
 /** Transliterate Telugu (and pass through Latin) into lowercase Latin. */
 export function toEnglishName(input: string | null | undefined): string | null {
   if (!input) return null;
-  const text = input.normalize("NFKC").trim();
+  let text = input.normalize("NFKC").trim();
+  text = stripPersonName(text);
   if (!text) return null;
 
   if (!hasTelugu(text)) {
     const latin = text
-      .replace(/[^A-Za-z0-9\s\-'.]/g, " ")
+      .replace(/[^A-Za-z\s\-'.]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .toLowerCase();
@@ -163,12 +179,12 @@ export function toEnglishName(input: string | null | undefined): string | null {
       continue;
     }
     if (MATRAS[ch] || ch === VIRAMA) continue;
-    if (/[A-Za-z0-9]/.test(ch)) {
+    if (/[A-Za-z]/.test(ch)) {
       out += ch.toLowerCase();
       continue;
     }
-    if (/[\u0C66-\u0C6F]/.test(ch)) {
-      out += String(ch.charCodeAt(0) - 0x0c66);
+    // Skip Telugu/ASCII digits — OCR often injects ౩ into names
+    if (/[0-9\u0C66-\u0C6F]/.test(ch)) {
       continue;
     }
   }

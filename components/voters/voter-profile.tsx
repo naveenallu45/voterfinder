@@ -75,38 +75,57 @@ export function VoterProfile({ voter }: { voter: Voter }) {
         <div className="rounded-2xl border border-border bg-white p-5">
           <div className="mb-4 flex flex-wrap items-center gap-2">
             <h1 className="text-2xl font-semibold tracking-tight">
-              {voter.name || "Unnamed voter"}
+              {voter.name || voter.englishName || "Unnamed voter"}
             </h1>
             {voter.faceStatus ? (
               <Badge tone="neutral">{voter.faceStatus.replaceAll("_", " ")}</Badge>
             ) : null}
           </div>
-          {voter.englishName ? (
-            <p className="mb-4 text-base capitalize text-muted-foreground">{voter.englishName}</p>
-          ) : null}
 
-          <Field label="Voter ID / EPIC" value={voter.voterId} />
-          <Field label="Ward" value={voter.wardNumber} />
-          <Field label="House number" value={voter.houseNumber} />
-          <Field label="Age" value={voter.age} />
-          <Field label="Gender" value={voter.gender} />
+          <Field label="Name (Telugu)" value={voter.name} />
           <Field
-            label="Relative name"
+            label="Name (English)"
             value={
-              voter.relativeName
-                ? voter.englishRelativeName
-                  ? `${voter.relativeName} (${voter.englishRelativeName})`
-                  : voter.relativeName
-                : null
+              voter.englishName ? (
+                <span className="capitalize">{voter.englishName}</span>
+              ) : null
             }
           />
-          <Field label="Relation type" value={voter.relationType} />
-          <Field label="Address" value={voter.address} />
-          <Field label="Assembly constituency" value={voter.assemblyConstituency} />
+          <Field
+            label={
+              voter.relationType === "Husband"
+                ? "Husband's name (Telugu)"
+                : voter.relationType === "Mother"
+                  ? "Mother's name (Telugu)"
+                  : voter.relationType === "Father"
+                    ? "Father's name (Telugu)"
+                    : "Relative name (Telugu)"
+            }
+            value={voter.relativeName}
+          />
+          <Field
+            label={
+              voter.relationType === "Husband"
+                ? "Husband's name (English)"
+                : voter.relationType === "Mother"
+                  ? "Mother's name (English)"
+                  : voter.relationType === "Father"
+                    ? "Father's name (English)"
+                    : "Relative name (English)"
+            }
+            value={
+              voter.englishRelativeName ? (
+                <span className="capitalize">{voter.englishRelativeName}</span>
+              ) : null
+            }
+          />
+          <Field label="Voter ID / EPIC" value={voter.voterId} />
+          <Field label="Gender" value={voter.gender} />
+          <Field label="Ward number" value={voter.wardNumber} />
+          <Field label="Page number" value={voter.sourcePage} />
+          <Field label="Order number" value={voter.serialNumber} />
           <Field label="Part number" value={voter.partNumber} />
-          <Field label="Serial number" value={voter.serialNumber} />
           <Field label="Source PDF" value={voter.sourcePdf} />
-          <Field label="Source page" value={voter.sourcePage} />
           <Field label="Face processing note" value={voter.faceError} />
 
           {raw && Object.keys(raw).length > 0 ? (

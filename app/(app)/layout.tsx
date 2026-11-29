@@ -1,6 +1,6 @@
 import { AppShell } from "@/components/layout/app-shell";
 
-export default function AuthenticatedLayout({
+export default function AppLayout({
   children,
 }: {
   children: React.ReactNode;

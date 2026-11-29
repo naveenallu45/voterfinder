@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { FileUp, Loader2, Search } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
+import { FileUp, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -28,12 +28,14 @@ export function VoterSearch() {
   const [debouncedQ, setDebouncedQ] = useState("");
   const [ward, setWard] = useState("all");
   const [wards, setWards] = useState<Ward[]>([]);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SearchResponse["data"] | null>(null);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [isPending, startTransition] = useTransition();
+  const requestId = useRef(0);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQ(q), 220);
+    const t = setTimeout(() => setDebouncedQ(q.trim()), 140);
     return () => clearTimeout(t);
   }, [q]);
 
@@ -47,7 +49,7 @@ export function VoterSearch() {
   }, []);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    const id = ++requestId.current;
     setError(null);
     try {
       const params = new URLSearchParams({
@@ -56,17 +58,19 @@ export function VoterSearch() {
       });
       const res = await fetch(`/api/voters?${params}`);
       const json: SearchResponse = await res.json();
+      if (id !== requestId.current) return;
       if (!json.success) {
         setError(json.error || "Search failed");
-        setResult(null);
-      } else {
-        setResult(json.data || null);
+        return;
       }
+      startTransition(() => {
+        setResult(json.data || null);
+        setInitialLoading(false);
+      });
     } catch {
+      if (id !== requestId.current) return;
       setError("Unable to reach the server");
-      setResult(null);
-    } finally {
-      setLoading(false);
+      setInitialLoading(false);
     }
   }, [debouncedQ, ward]);
 
@@ -75,6 +79,7 @@ export function VoterSearch() {
   }, [load]);
 
   const emptyDb = result && result.total === 0 && !debouncedQ && ward === "all";
+  const showInitialSpinner = initialLoading && !result;
 
   return (
     <div className="space-y-6">
@@ -91,9 +96,11 @@ export function VoterSearch() {
             <Input
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="Search Telugu or English name, voter ID, house no..."
+              placeholder=""
               className="h-12 pl-10 text-base"
               aria-label="Search voters"
+              autoComplete="off"
+              spellCheck={false}
             />
           </div>
           <Select
@@ -119,10 +126,9 @@ export function VoterSearch() {
         </div>
       ) : null}
 
-      {loading ? (
-        <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          Searching…
+      {showInitialSpinner ? (
+        <div className="py-16 text-center text-sm text-muted-foreground">
+          Loading voters…
         </div>
       ) : emptyDb ? (
         <EmptyState
@@ -136,15 +142,24 @@ export function VoterSearch() {
         <EmptyState
           icon={Search}
           title="No matching voters"
-          description="Try a different name, voter ID, house number, or ward."
+          description="Try a shorter name piece (allu, ram, navi) or voter ID."
         />
       ) : (
         <>
-          <div className="text-sm text-muted-foreground">
-            {result?.total ?? 0} result{(result?.total ?? 0) === 1 ? "" : "s"}
-            {debouncedQ ? ` for “${debouncedQ}”` : ""}
+          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+            <span>
+              {result?.items.length ?? 0}{" "}
+              {debouncedQ
+                ? `result${(result?.items.length ?? 0) === 1 ? "" : "s"} for “${debouncedQ}”`
+                : `voter${(result?.items.length ?? 0) === 1 ? "" : "s"}`}
+            </span>
+            {isPending ? (
+              <span className="text-xs text-muted-foreground/70">updating…</span>
+            ) : null}
           </div>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div
+            className={`grid gap-3 sm:grid-cols-2 ${isPending ? "opacity-80" : ""}`}
+          >
             {result?.items.map((voter) => (
               <VoterCard key={voter.id} voter={voter} />
             ))}

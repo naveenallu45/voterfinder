@@ -9,8 +9,8 @@ export const paginationSchema = z.object({
 export const voterSearchSchema = z.object({
   q: z.string().trim().max(200).optional().default(""),
   ward: z.string().trim().max(50).optional().default(""),
-  /** Ranked page size — keep small for production latency on Neon. */
-  limit: z.coerce.number().int().min(1).max(200).default(80),
+  /** Optional cap; omit / omit small values → return full list (no pagination). */
+  limit: z.coerce.number().int().min(1).max(20000).optional(),
 });
 
 export const loginSchema = z.object({
