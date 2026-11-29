@@ -43,15 +43,15 @@ export function VoterSearch() {
   const [ward, setWard] = useState("all");
   const [wards, setWards] = useState<Ward[]>(() => readWardsCache() || []);
   const [error, setError] = useState<string | null>(null);
-  const [pool, setPool] = useState<VoterCardData[] | null>(null);
-  const [index, setIndex] = useState<SearchIndexEntry<VoterCardData>[] | null>(
+  /** Full list (all wards) — ward filter is client-side, no reload. */
+  const [allPool, setAllPool] = useState<VoterCardData[] | null>(null);
+  const [allIndex, setAllIndex] = useState<SearchIndexEntry<VoterCardData>[] | null>(
     null
   );
   const [loadingPool, setLoadingPool] = useState(
     () => !hasVotersCacheSync("all")
   );
   const [visibleCount, setVisibleCount] = useState(FIRST_BATCH);
-  const requestId = useRef(0);
   const showAllFromCache = useRef(false);
 
   useEffect(() => {
@@ -67,64 +67,72 @@ export function VoterSearch() {
       .catch(() => undefined);
   }, []);
 
+  // Load full list once — never refetch just to change ward.
   useEffect(() => {
-    const id = ++requestId.current;
-    setError(null);
-    let hadCache = false;
+    let cancelled = false;
 
     void (async () => {
-      const cachedItems = await readVotersCache(ward);
-      if (id !== requestId.current) return;
+      setError(null);
+      const cachedItems = await readVotersCache("all");
+      if (cancelled) return;
 
       if (cachedItems !== null) {
-        hadCache = true;
-        setPool(cachedItems);
-        setIndex(buildSearchIndex(cachedItems));
+        setAllPool(cachedItems);
+        setAllIndex(buildSearchIndex(cachedItems));
         setLoadingPool(false);
         showAllFromCache.current = true;
       } else {
         setLoadingPool(true);
-        setPool(null);
-        setIndex(null);
-        showAllFromCache.current = false;
       }
 
-      const params = new URLSearchParams({
-        q: "",
-        ward: ward === "all" ? "" : ward,
-      });
-
       try {
-        const res = await fetch(`/api/voters?${params}`);
+        const res = await fetch("/api/voters?q=&ward=");
         const json: SearchResponse = await res.json();
-        if (id !== requestId.current) return;
+        if (cancelled) return;
         if (!json.success) {
-          if (!hadCache) {
+          if (cachedItems === null) {
             setError(json.error || "Failed to load voters");
-            setPool([]);
-            setIndex([]);
+            setAllPool([]);
+            setAllIndex([]);
           }
           return;
         }
         const items = json.data?.items || [];
-        await writeVotersCache(ward, items);
-        if (id !== requestId.current) return;
-        setPool(items);
-        setIndex(buildSearchIndex(items));
+        await writeVotersCache("all", items);
+        if (cancelled) return;
+        setAllPool(items);
+        setAllIndex(buildSearchIndex(items));
       } catch {
-        if (id !== requestId.current) return;
-        if (!hadCache) {
+        if (cancelled) return;
+        if (cachedItems === null) {
           setError("Unable to reach the server");
-          setPool([]);
-          setIndex([]);
+          setAllPool([]);
+          setAllIndex([]);
         }
       } finally {
-        if (id === requestId.current) setLoadingPool(false);
+        if (!cancelled) setLoadingPool(false);
       }
     })();
-  }, [ward]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const query = q.trim();
+
+  const pool = useMemo(() => {
+    if (!allPool) return null;
+    if (ward === "all") return allPool;
+    return allPool.filter((v) => v.wardNumber === ward);
+  }, [allPool, ward]);
+
+  const index = useMemo(() => {
+    if (!pool) return null;
+    // Reuse full index when all wards; otherwise build for ward slice.
+    if (ward === "all") return allIndex;
+    return buildSearchIndex(pool);
+  }, [pool, ward, allIndex]);
 
   const ranked = useMemo(() => {
     if (!pool) return [];
@@ -144,7 +152,7 @@ export function VoterSearch() {
       return;
     }
     setVisibleCount(Math.min(FIRST_BATCH, ranked.length || FIRST_BATCH));
-  }, [ranked, query]);
+  }, [ranked, query, ward]);
 
   useEffect(() => {
     if (query) return;
@@ -177,17 +185,32 @@ export function VoterSearch() {
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [ranked, query]);
+  }, [ranked, query, ward]);
 
   const visible = useMemo(
     () => ranked.slice(0, visibleCount),
     [ranked, visibleCount]
   );
 
-  const emptyDb = pool !== null && pool.length === 0 && ward === "all" && !error;
-  const showInitialSpinner = loadingPool && pool === null;
+  const emptyDb =
+    allPool !== null && allPool.length === 0 && ward === "all" && !error;
+  const showInitialSpinner = loadingPool && allPool === null;
   const showingSearch = Boolean(query);
   const stillLoadingMore = visibleCount < ranked.length;
+
+  function onSearchChange(value: string) {
+    setQ(value);
+    // Typing a search clears ward filter
+    if (value.trim() && ward !== "all") {
+      setWard("all");
+    }
+  }
+
+  function onWardChange(value: string) {
+    setWard(value);
+    // Choosing a ward clears search
+    if (q) setQ("");
+  }
 
   return (
     <div className="space-y-6">
@@ -203,7 +226,7 @@ export function VoterSearch() {
             <Input
               type="search"
               value={q}
-              onChange={(e) => setQ(e.target.value)}
+              onChange={(e) => onSearchChange(e.target.value)}
               placeholder=""
               className="h-12 pl-10 text-base"
               aria-label="Search voters"
@@ -217,7 +240,7 @@ export function VoterSearch() {
           </div>
           <Select
             value={ward}
-            onChange={(e) => setWard(e.target.value)}
+            onChange={(e) => onWardChange(e.target.value)}
             className="sm:w-48"
             aria-label="Filter by ward"
           >
@@ -256,13 +279,21 @@ export function VoterSearch() {
           title="No matching voters"
           description="Try a shorter name piece (allu, ram, navi) or voter ID."
         />
+      ) : ranked.length === 0 && ward !== "all" ? (
+        <EmptyState
+          icon={Search}
+          title="No voters in this ward"
+          description="Pick another ward or clear the filter."
+        />
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <span>
               {showingSearch
                 ? `Showing ${visible.length} of ${ranked.length} for “${query}”`
-                : `Showing ${visible.length} of ${ranked.length} voters`}
+                : ward !== "all"
+                  ? `Showing ${visible.length} of ${ranked.length} in ward ${ward}`
+                  : `Showing ${visible.length} of ${ranked.length} voters`}
             </span>
             {stillLoadingMore ? (
               <span className="text-xs text-muted-foreground/70">loading more…</span>
