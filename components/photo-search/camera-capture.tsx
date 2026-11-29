@@ -17,6 +17,7 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<File | null>(null);
   const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
+  const [videoReady, setVideoReady] = useState(false);
 
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -24,6 +25,7 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    setVideoReady(false);
   }, []);
 
   useEffect(() => {
@@ -33,8 +35,41 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
     };
   }, [stopCamera, previewUrl]);
 
+  // Attach stream after <video> mounts — avoids black/blank preview.
+  useEffect(() => {
+    if (mode !== "camera") return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video || !stream) return;
+
+    setVideoReady(false);
+    video.srcObject = stream;
+    video.muted = true;
+    video.setAttribute("playsinline", "true");
+    video.setAttribute("webkit-playsinline", "true");
+
+    const markReady = () => {
+      setVideoReady(true);
+      void video.play().catch(() => undefined);
+    };
+
+    if (video.readyState >= 2) {
+      markReady();
+    } else {
+      video.addEventListener("loadeddata", markReady, { once: true });
+      video.addEventListener("loadedmetadata", markReady, { once: true });
+    }
+    void video.play().catch(() => undefined);
+
+    return () => {
+      video.removeEventListener("loadeddata", markReady);
+      video.removeEventListener("loadedmetadata", markReady);
+    };
+  }, [mode, facingMode]);
+
   async function openCamera(facing: "environment" | "user" = facingMode) {
     setError(null);
+    setVideoReady(false);
     if (!navigator.mediaDevices?.getUserMedia) {
       setError("Camera is not supported in this browser.");
       return;
@@ -44,7 +79,11 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
       let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: facing } },
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
           audio: false,
         });
       } catch {
@@ -56,12 +95,6 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
       streamRef.current = stream;
       setFacingMode(facing);
       setMode("camera");
-      requestAnimationFrame(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play();
-        }
-      });
     } catch (err) {
       const name = err instanceof DOMException ? err.name : "";
       if (name === "NotAllowedError" || name === "PermissionDeniedError") {
@@ -77,10 +110,19 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
 
   function capture() {
     const video = videoRef.current;
-    if (!video) return;
+    if (!video || !videoReady) {
+      setError("Camera is still starting. Wait a moment and try again.");
+      return;
+    }
+    const width = video.videoWidth || 640;
+    const height = video.videoHeight || 480;
+    if (width < 2 || height < 2) {
+      setError("Camera preview is not ready yet.");
+      return;
+    }
     const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth || 640;
-    canvas.height = video.videoHeight || 480;
+    canvas.width = width;
+    canvas.height = height;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     // Front camera preview feels mirrored; un-mirror so ArcFace matches roll photos
@@ -185,16 +227,24 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
       ) : null}
 
       {mode === "camera" ? (
-        <div className="overflow-hidden rounded-2xl border border-border bg-black">
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            autoPlay
-            className={`aspect-[3/4] w-full object-cover sm:aspect-video ${
-              facingMode === "user" ? "scale-x-[-1]" : ""
-            }`}
-          />
+        <div className="overflow-hidden rounded-2xl border border-border bg-zinc-900">
+          <div className="relative aspect-[3/4] w-full bg-zinc-900 sm:aspect-video">
+            {!videoReady ? (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-zinc-900 text-sm text-white/80">
+                <Camera className="h-6 w-6 animate-pulse" />
+                Starting camera…
+              </div>
+            ) : null}
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              autoPlay
+              className={`h-full w-full object-cover ${
+                facingMode === "user" ? "scale-x-[-1]" : ""
+              } ${videoReady ? "opacity-100" : "opacity-0"}`}
+            />
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3">
             <Button variant="secondary" onClick={clearPreview}>
               <X className="h-4 w-4" />
@@ -210,7 +260,7 @@ export function CameraCapture({ onConfirm, disabled }: Props) {
                 <SwitchCamera className="h-4 w-4" />
                 Flip
               </Button>
-              <Button onClick={capture}>
+              <Button onClick={capture} disabled={!videoReady}>
                 <Camera className="h-4 w-4" />
                 Capture
               </Button>
