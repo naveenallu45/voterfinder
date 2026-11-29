@@ -17,7 +17,15 @@ export async function GET(request: NextRequest) {
     }
 
     const result = await searchVoters(parsed.data);
-    return ok(result);
+    const response = ok(result);
+    // Browser can reuse the list briefly on refresh (client also session-caches).
+    if (!parsed.data.q?.trim()) {
+      response.headers.set(
+        "Cache-Control",
+        "private, max-age=30, stale-while-revalidate=300"
+      );
+    }
+    return response;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Search failed";
     return serverError(message);

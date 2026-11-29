@@ -11,6 +11,12 @@ import {
   rankIndexedVoters,
   type SearchIndexEntry,
 } from "@/lib/utils/fuzzy-name";
+import {
+  readVotersCache,
+  readWardsCache,
+  writeVotersCache,
+  writeWardsCache,
+} from "@/lib/utils/voter-list-cache";
 
 type Ward = {
   id: string;
@@ -31,32 +37,65 @@ type SearchResponse = {
 const FIRST_BATCH = 10;
 const NEXT_BATCH = 20;
 
+function hydrateFromCache(ward: string): {
+  items: VoterCardData[];
+  index: SearchIndexEntry<VoterCardData>[];
+} | null {
+  const items = readVotersCache(ward);
+  if (!items?.length) return null;
+  return { items, index: buildSearchIndex(items) };
+}
+
 export function VoterSearch() {
   const [q, setQ] = useState("");
   const [ward, setWard] = useState("all");
-  const [wards, setWards] = useState<Ward[]>([]);
+  const [wards, setWards] = useState<Ward[]>(() => readWardsCache() || []);
   const [error, setError] = useState<string | null>(null);
-  const [pool, setPool] = useState<VoterCardData[] | null>(null);
-  const [index, setIndex] = useState<SearchIndexEntry<VoterCardData>[] | null>(
-    null
+  const cachedBoot = useRef(hydrateFromCache("all"));
+  const [pool, setPool] = useState<VoterCardData[] | null>(
+    () => cachedBoot.current?.items ?? null
   );
-  const [loadingPool, setLoadingPool] = useState(true);
+  const [index, setIndex] = useState<SearchIndexEntry<VoterCardData>[] | null>(
+    () => cachedBoot.current?.index ?? null
+  );
+  const [loadingPool, setLoadingPool] = useState(() => !cachedBoot.current);
+  const [refreshing, setRefreshing] = useState(false);
   const [visibleCount, setVisibleCount] = useState(FIRST_BATCH);
   const requestId = useRef(0);
+  /** Skip progressive reveal once when we already have a full cached list. */
+  const showAllFromCache = useRef(Boolean(cachedBoot.current?.items.length));
 
   useEffect(() => {
     fetch("/api/wards")
       .then((r) => r.json())
       .then((json) => {
-        if (json.success) setWards(json.data || []);
+        if (json.success) {
+          const next = (json.data || []) as Ward[];
+          setWards(next);
+          writeWardsCache(next);
+        }
       })
       .catch(() => undefined);
   }, []);
 
   useEffect(() => {
     const id = ++requestId.current;
-    setLoadingPool(true);
     setError(null);
+
+    // Instant ward switch from cache when available
+    const cached = hydrateFromCache(ward);
+    if (cached) {
+      setPool(cached.items);
+      setIndex(cached.index);
+      setLoadingPool(false);
+      showAllFromCache.current = true;
+      setRefreshing(true);
+    } else {
+      setLoadingPool(true);
+      setPool(null);
+      setIndex(null);
+      showAllFromCache.current = false;
+    }
 
     const params = new URLSearchParams({
       q: "",
@@ -68,31 +107,37 @@ export function VoterSearch() {
       .then((json: SearchResponse) => {
         if (id !== requestId.current) return;
         if (!json.success) {
-          setError(json.error || "Failed to load voters");
-          setPool([]);
-          setIndex([]);
+          // Keep cached list if refresh fails
+          if (!cached) {
+            setError(json.error || "Failed to load voters");
+            setPool([]);
+            setIndex([]);
+          }
           return;
         }
         const items = json.data?.items || [];
-        // Build index off the critical path of setState when possible
+        writeVotersCache(ward, items);
         const built = buildSearchIndex(items);
         setPool(items);
         setIndex(built);
       })
       .catch(() => {
         if (id !== requestId.current) return;
-        setError("Unable to reach the server");
-        setPool([]);
-        setIndex([]);
+        if (!cached) {
+          setError("Unable to reach the server");
+          setPool([]);
+          setIndex([]);
+        }
       })
       .finally(() => {
-        if (id === requestId.current) setLoadingPool(false);
+        if (id !== requestId.current) return;
+        setLoadingPool(false);
+        setRefreshing(false);
       });
   }, [ward]);
 
   const query = q.trim();
 
-  // Sync rank — most relevant first, no debounce / transition delay
   const ranked = useMemo(() => {
     if (!pool) return [];
     if (!query) return pool;
@@ -100,19 +145,34 @@ export function VoterSearch() {
     return rankIndexedVoters(index, query, 0);
   }, [pool, index, query]);
 
-  // Instant top 10 before paint; then rAF-fill the rest aggressively
   useLayoutEffect(() => {
+    if (showAllFromCache.current && !query) {
+      setVisibleCount(ranked.length || FIRST_BATCH);
+      showAllFromCache.current = false;
+      return;
+    }
     setVisibleCount(Math.min(FIRST_BATCH, ranked.length || FIRST_BATCH));
-  }, [ranked]);
+  }, [ranked, query]);
 
   useEffect(() => {
     if (ranked.length <= FIRST_BATCH) return;
+
     let n = Math.min(FIRST_BATCH, ranked.length);
     let raf = 0;
     let cancelled = false;
 
+    // If layout already showed the full cached list, don't re-animate.
+    setVisibleCount((current) => {
+      if (current >= ranked.length) {
+        n = ranked.length;
+        return current;
+      }
+      n = Math.min(FIRST_BATCH, ranked.length);
+      return n;
+    });
+
     const pump = () => {
-      if (cancelled) return;
+      if (cancelled || n >= ranked.length) return;
       n = Math.min(n + NEXT_BATCH, ranked.length);
       setVisibleCount(n);
       if (n < ranked.length) {
@@ -125,7 +185,7 @@ export function VoterSearch() {
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [ranked]);
+  }, [ranked, query]);
 
   const visible = useMemo(
     () => ranked.slice(0, visibleCount),
@@ -139,12 +199,6 @@ export function VoterSearch() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-          Voter Finder
-        </h1>
-      </div>
-
       <div className="rounded-2xl border border-border bg-white p-4 sm:p-5">
         <form
           className="flex flex-col gap-3 sm:flex-row"
@@ -218,8 +272,8 @@ export function VoterSearch() {
                 ? `Showing ${visible.length} of ${ranked.length} for “${query}”`
                 : `Showing ${visible.length} of ${ranked.length} voters`}
             </span>
-            {loadingPool ? (
-              <span className="text-xs text-muted-foreground/70">updating…</span>
+            {refreshing ? (
+              <span className="text-xs text-muted-foreground/70">refreshing…</span>
             ) : stillLoadingMore ? (
               <span className="text-xs text-muted-foreground/70">loading more…</span>
             ) : null}
