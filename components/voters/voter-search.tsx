@@ -146,7 +146,12 @@ export function VoterSearch() {
   }, [pool, index, query]);
 
   useLayoutEffect(() => {
-    if (showAllFromCache.current && !query) {
+    // Search: show all matches at once (avoids remounting photos while typing).
+    if (query) {
+      setVisibleCount(ranked.length || FIRST_BATCH);
+      return;
+    }
+    if (showAllFromCache.current) {
       setVisibleCount(ranked.length || FIRST_BATCH);
       showAllFromCache.current = false;
       return;
@@ -154,14 +159,15 @@ export function VoterSearch() {
     setVisibleCount(Math.min(FIRST_BATCH, ranked.length || FIRST_BATCH));
   }, [ranked, query]);
 
+  // Browse-only progressive fill (not during search).
   useEffect(() => {
+    if (query) return;
     if (ranked.length <= FIRST_BATCH) return;
 
     let n = Math.min(FIRST_BATCH, ranked.length);
     let raf = 0;
     let cancelled = false;
 
-    // If layout already showed the full cached list, don't re-animate.
     setVisibleCount((current) => {
       if (current >= ranked.length) {
         n = ranked.length;

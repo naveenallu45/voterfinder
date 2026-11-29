@@ -20,10 +20,16 @@ export async function GET(_request: NextRequest, { params }: Params) {
   try {
     const buffer = await readStorageFile(storageKey);
     const mime = guessMimeFromExt(storageKey);
+    // Voter photos are stable — let the browser keep them so search/refresh
+    // does not re-download every time.
+    const cacheControl = storageKey.startsWith("voters/")
+      ? "private, max-age=86400, stale-while-revalidate=604800"
+      : "private, max-age=300";
+
     return new Response(new Uint8Array(buffer), {
       headers: {
         "Content-Type": mime,
-        "Cache-Control": "private, no-cache, must-revalidate",
+        "Cache-Control": cacheControl,
         "X-Content-Type-Options": "nosniff",
       },
     });
