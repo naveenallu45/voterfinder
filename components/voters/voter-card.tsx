@@ -1,5 +1,4 @@
 import { memo } from "react";
-import Link from "next/link";
 import { User } from "lucide-react";
 import { voterImageUrl } from "@/lib/utils/image-url";
 
@@ -92,9 +91,8 @@ export const VoterCard = memo(function VoterCard({
   const src = voterImageUrl(voter.imagePath, voter.id);
 
   return (
-    <Link
-      href={`/voters/${voter.id}`}
-      className="flex gap-3 rounded-2xl border border-border bg-white p-3 transition hover:border-gray-300 hover:shadow-sm sm:gap-4 sm:p-4"
+    <article
+      className="flex gap-3 rounded-2xl border border-border bg-white p-3 sm:gap-4 sm:p-4"
       style={{ contentVisibility: "auto", containIntrinsicSize: "auto 140px" }}
     >
       <div className="h-28 w-20 shrink-0 overflow-hidden rounded-xl border border-border bg-muted sm:h-24">
@@ -153,6 +151,6 @@ export const VoterCard = memo(function VoterCard({
           ) : null}
         </div>
       </div>
-    </Link>
+    </article>
   );
 });

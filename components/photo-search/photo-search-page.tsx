@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import Link from "next/link";
 import { AlertTriangle, Loader2, User } from "lucide-react";
 import { CameraCapture } from "@/components/photo-search/camera-capture";
 import { Badge } from "@/components/ui/badge";
@@ -90,10 +89,9 @@ export function PhotoSearchPage() {
             {outcome.matches.map((m) => {
               const src = voterImageUrl(m.imagePath, m.id);
               return (
-                <Link
+                <article
                   key={m.id}
-                  href={`/voters/${m.id}`}
-                  className="flex gap-4 rounded-2xl border border-border bg-white p-4 transition hover:border-gray-300 hover:shadow-sm"
+                  className="flex gap-4 rounded-2xl border border-border bg-white p-4"
                 >
                   <div className="h-20 w-16 shrink-0 overflow-hidden rounded-xl border border-border bg-muted">
                     {src ? (
@@ -127,7 +125,7 @@ export function PhotoSearchPage() {
                       {m.gender ? <span>{m.gender}</span> : null}
                     </div>
                   </div>
-                </Link>
+                </article>
               );
             })}
           </div>
