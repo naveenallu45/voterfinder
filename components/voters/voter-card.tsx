@@ -1,3 +1,4 @@
+import { memo } from "react";
 import Link from "next/link";
 import { User } from "lucide-react";
 import { voterImageUrl } from "@/lib/utils/image-url";
@@ -83,18 +84,29 @@ function NameBlock({
   );
 }
 
-export function VoterCard({ voter }: { voter: VoterCardData }) {
+export const VoterCard = memo(function VoterCard({
+  voter,
+}: {
+  voter: VoterCardData;
+}) {
   const src = voterImageUrl(voter.imagePath, voter.id);
 
   return (
     <Link
       href={`/voters/${voter.id}`}
       className="flex gap-3 rounded-2xl border border-border bg-white p-3 transition hover:border-gray-300 hover:shadow-sm sm:gap-4 sm:p-4"
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 140px" }}
     >
       <div className="h-28 w-20 shrink-0 overflow-hidden rounded-xl border border-border bg-muted sm:h-24">
         {src ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={src} alt="" className="h-full w-full object-cover" />
+          <img
+            src={src}
+            alt=""
+            className="h-full w-full object-cover"
+            loading="lazy"
+            decoding="async"
+          />
         ) : (
           <div className="flex h-full w-full items-center justify-center text-muted-foreground">
             <User className="h-6 w-6" />
@@ -143,4 +155,4 @@ export function VoterCard({ voter }: { voter: VoterCardData }) {
       </div>
     </Link>
   );
-}
+});

@@ -1,12 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FileUp, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { EmptyState } from "@/components/ui/empty-state";
 import { VoterCard, type VoterCardData } from "@/components/voters/voter-card";
-import { rankVotersByQuery } from "@/lib/utils/fuzzy-name";
+import {
+  buildSearchIndex,
+  rankIndexedVoters,
+  type SearchIndexEntry,
+} from "@/lib/utils/fuzzy-name";
 
 type Ward = {
   id: string;
@@ -24,21 +28,21 @@ type SearchResponse = {
   error?: string;
 };
 
+const FIRST_BATCH = 10;
+const NEXT_BATCH = 20;
+
 export function VoterSearch() {
   const [q, setQ] = useState("");
-  const [liveQ, setLiveQ] = useState("");
   const [ward, setWard] = useState("all");
   const [wards, setWards] = useState<Ward[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [pool, setPool] = useState<VoterCardData[] | null>(null);
+  const [index, setIndex] = useState<SearchIndexEntry<VoterCardData>[] | null>(
+    null
+  );
   const [loadingPool, setLoadingPool] = useState(true);
+  const [visibleCount, setVisibleCount] = useState(FIRST_BATCH);
   const requestId = useRef(0);
-
-  // Auto-search as you type (no Enter needed); short debounce keeps typing smooth.
-  useEffect(() => {
-    const t = setTimeout(() => setLiveQ(q.trim()), 80);
-    return () => clearTimeout(t);
-  }, [q]);
 
   useEffect(() => {
     fetch("/api/wards")
@@ -49,7 +53,6 @@ export function VoterSearch() {
       .catch(() => undefined);
   }, []);
 
-  // Load full ward list once — search ranks client-side (no reload per keystroke).
   useEffect(() => {
     const id = ++requestId.current;
     setLoadingPool(true);
@@ -67,32 +70,72 @@ export function VoterSearch() {
         if (!json.success) {
           setError(json.error || "Failed to load voters");
           setPool([]);
+          setIndex([]);
           return;
         }
-        setPool(json.data?.items || []);
+        const items = json.data?.items || [];
+        // Build index off the critical path of setState when possible
+        const built = buildSearchIndex(items);
+        setPool(items);
+        setIndex(built);
       })
       .catch(() => {
         if (id !== requestId.current) return;
         setError("Unable to reach the server");
         setPool([]);
+        setIndex([]);
       })
       .finally(() => {
         if (id === requestId.current) setLoadingPool(false);
       });
   }, [ward]);
 
-  const filtered = useMemo(() => {
+  const query = q.trim();
+
+  // Sync rank — most relevant first, no debounce / transition delay
+  const ranked = useMemo(() => {
     if (!pool) return [];
-    if (!liveQ) return pool;
-    return rankVotersByQuery(pool, liveQ);
-  }, [pool, liveQ]);
+    if (!query) return pool;
+    if (!index) return [];
+    return rankIndexedVoters(index, query, 0);
+  }, [pool, index, query]);
+
+  // Instant top 10 before paint; then rAF-fill the rest aggressively
+  useLayoutEffect(() => {
+    setVisibleCount(Math.min(FIRST_BATCH, ranked.length || FIRST_BATCH));
+  }, [ranked]);
+
+  useEffect(() => {
+    if (ranked.length <= FIRST_BATCH) return;
+    let n = Math.min(FIRST_BATCH, ranked.length);
+    let raf = 0;
+    let cancelled = false;
+
+    const pump = () => {
+      if (cancelled) return;
+      n = Math.min(n + NEXT_BATCH, ranked.length);
+      setVisibleCount(n);
+      if (n < ranked.length) {
+        raf = requestAnimationFrame(pump);
+      }
+    };
+
+    raf = requestAnimationFrame(pump);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [ranked]);
+
+  const visible = useMemo(
+    () => ranked.slice(0, visibleCount),
+    [ranked, visibleCount]
+  );
 
   const emptyDb = pool !== null && pool.length === 0 && ward === "all" && !error;
   const showInitialSpinner = loadingPool && pool === null;
-
-  function applyNow(value?: string) {
-    setLiveQ((value ?? q).trim());
-  }
+  const showingSearch = Boolean(query);
+  const stillLoadingMore = visibleCount < ranked.length;
 
   return (
     <div className="space-y-6">
@@ -107,7 +150,6 @@ export function VoterSearch() {
           className="flex flex-col gap-3 sm:flex-row"
           onSubmit={(e) => {
             e.preventDefault();
-            applyNow();
           }}
         >
           <div className="relative flex-1">
@@ -162,7 +204,7 @@ export function VoterSearch() {
           actionHref="/import"
           actionLabel="Import PDF"
         />
-      ) : filtered.length === 0 && liveQ ? (
+      ) : ranked.length === 0 && showingSearch ? (
         <EmptyState
           icon={Search}
           title="No matching voters"
@@ -170,21 +212,20 @@ export function VoterSearch() {
         />
       ) : (
         <>
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <span>
-              {filtered.length}{" "}
-              {liveQ
-                ? `result${filtered.length === 1 ? "" : "s"} for “${liveQ}”`
-                : `voter${filtered.length === 1 ? "" : "s"}`}
+              {showingSearch
+                ? `Showing ${visible.length} of ${ranked.length} for “${query}”`
+                : `Showing ${visible.length} of ${ranked.length} voters`}
             </span>
             {loadingPool ? (
               <span className="text-xs text-muted-foreground/70">updating…</span>
+            ) : stillLoadingMore ? (
+              <span className="text-xs text-muted-foreground/70">loading more…</span>
             ) : null}
           </div>
-          <div
-            className={`grid gap-3 sm:grid-cols-2 ${loadingPool ? "opacity-80" : ""}`}
-          >
-            {filtered.map((voter) => (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {visible.map((voter) => (
               <VoterCard key={voter.id} voter={voter} />
             ))}
           </div>

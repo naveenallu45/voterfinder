@@ -519,12 +519,13 @@ export function relevanceScore(voter: RankableVoter, query: string): number {
 /** Filter + sort voters so the most relevant matches appear first. */
 export function rankVotersByQuery<T extends RankableVoter>(
   voters: T[],
-  query: string
+  query: string,
+  limit = 0
 ): T[] {
   const q = query.trim();
   if (!q) return voters;
 
-  return voters
+  const ranked = voters
     .map((v) => ({ v, score: relevanceScore(v, q) }))
     .filter((row) => row.score > 0)
     .sort((a, b) => {
@@ -532,6 +533,253 @@ export function rankVotersByQuery<T extends RankableVoter>(
       return (a.v.englishName || a.v.name || "").localeCompare(
         b.v.englishName || b.v.name || ""
       );
-    })
-    .map((row) => row.v);
+    });
+
+  const sliced = limit > 0 ? ranked.slice(0, limit) : ranked;
+  return sliced.map((row) => row.v);
+}
+
+/** Precomputed fields for aggressive client-side search. */
+export type SearchIndexEntry<T extends RankableVoter = RankableVoter> = {
+  voter: T;
+  en: string;
+  enTokens: string[];
+  enFolded: string[];
+  enSkel: string[];
+  rel: string;
+  relTokens: string[];
+  relFolded: string[];
+  relSkel: string[];
+  telugu: string;
+  vid: string;
+  nameLen: number;
+};
+
+function tokenizeLatin(s: string): string[] {
+  return s
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/[^a-z0-9]/g, ""))
+    .filter(Boolean);
+}
+
+/** Build once when the voter pool loads — search then scores without re-parsing. */
+export function buildSearchIndex<T extends RankableVoter>(
+  voters: T[]
+): SearchIndexEntry<T>[] {
+  return voters.map((voter) => {
+    const en = (voter.englishName || "").toLowerCase().trim();
+    const rel = (voter.englishRelativeName || "").toLowerCase().trim();
+    const enTokens = tokenizeLatin(en);
+    const relTokens = tokenizeLatin(rel);
+    return {
+      voter,
+      en,
+      enTokens,
+      enFolded: enTokens.map((t) => phoneticFold(t).replace(/\s+/g, "")),
+      enSkel: enTokens.map((t) => consonantSkeleton(t)),
+      rel,
+      relTokens,
+      relFolded: relTokens.map((t) => phoneticFold(t).replace(/\s+/g, "")),
+      relSkel: relTokens.map((t) => consonantSkeleton(t)),
+      telugu: `${voter.name || ""} ${voter.relativeName || ""}`.toLowerCase(),
+      vid: (voter.voterId || "").toLowerCase().replace(/\s+/g, ""),
+      nameLen: (voter.englishName || voter.name || "").length,
+    };
+  });
+}
+
+function scoreTokenLists(
+  tokens: string[],
+  folded: string[],
+  skels: string[],
+  word: string,
+  foldedQ: string,
+  skelQ: string
+): { score: number; pos: number } {
+  let best = 0;
+  let pos = 99;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    let s = 0;
+    if (t === word) s = 100;
+    else if (t.startsWith(word) && word.length >= 2) s = Math.max(90 - i * 2, 80);
+    else if (word.length >= 3 && t.includes(word)) s = Math.max(85 - i * 2, 75);
+    else {
+      const f = folded[i] || "";
+      const sk = skels[i] || "";
+      if (f && f === foldedQ) s = 92;
+      else if (f && (f.startsWith(foldedQ) || (foldedQ.startsWith(f) && f.length >= 4)))
+        s = 80;
+      else if (skelQ.length >= 2 && sk.length >= 2 && sk === skelQ) s = 78;
+      else if (
+        skelQ.length >= 2 &&
+        sk.length >= 2 &&
+        Math.min(sk.length, skelQ.length) >= 2 &&
+        (sk.startsWith(skelQ) || skelQ.startsWith(sk))
+      ) {
+        s = 62;
+      } else if (f && foldedQ) {
+        const dist = editDistance(f, foldedQ);
+        const max = maxSpellDistance(Math.min(f.length, foldedQ.length));
+        if (dist <= max) s = Math.round(72 - dist * 12);
+        else if (skelQ.length >= 3 && sk.length >= 3 && editDistance(sk, skelQ) <= 1) {
+          s = 55;
+        }
+      }
+    }
+    if (s > best) {
+      best = s;
+      pos = i;
+    } else if (s >= 78 && i < pos) {
+      pos = i;
+    }
+  }
+  return { score: best, pos };
+}
+
+/**
+ * Fast ranked search over a prebuilt index.
+ * Returns most-relevant first; `limit` caps DOM work (default 80).
+ */
+export function rankIndexedVoters<T extends RankableVoter>(
+  index: SearchIndexEntry<T>[],
+  query: string,
+  /** Cap results; 0 / omit = all relevant matches (caller can progressive-render). */
+  limit = 0
+): T[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return index.map((e) => e.voter);
+
+  const take = (rows: T[]) => (limit > 0 ? rows.slice(0, limit) : rows);
+
+  const compact = q.replace(/\s+/g, "");
+  const looksLikeEpic = /^[a-z]{2,5}\d{3,12}$/i.test(compact);
+  const englishQ = q.replace(/[^a-z0-9\s]/gi, " ").replace(/\s+/g, " ").trim();
+
+  if (looksLikeEpic || (/^\d{3,}$/.test(compact) && compact.length >= 4)) {
+    const hits: Array<{ v: T; score: number }> = [];
+    for (const e of index) {
+      if (!e.vid) continue;
+      let score = 0;
+      if (e.vid === compact) score = 990_000;
+      else if (e.vid.startsWith(compact) && compact.length >= 3) score = 920_000;
+      else if (compact.length >= 4 && e.vid.includes(compact)) score = 850_000;
+      if (score > 0) hits.push({ v: e.voter, score });
+    }
+    hits.sort((a, b) => b.score - a.score);
+    return take(hits.map((h) => h.v));
+  }
+
+  // Telugu / script query
+  if (!/[a-z0-9]/i.test(q)) {
+    const hits: Array<{ v: T; score: number }> = [];
+    for (const e of index) {
+      let score = 0;
+      if (e.telugu === q || e.en === q) score = 1_000_000;
+      else if (e.telugu.startsWith(q) || e.en.startsWith(q)) score = 900_000;
+      else if (e.telugu.includes(q) || e.en.includes(q)) score = 700_000;
+      if (score > 0) hits.push({ v: e.voter, score });
+    }
+    hits.sort((a, b) => b.score - a.score);
+    return take(hits.map((h) => h.v));
+  }
+
+  const words = searchTokens(englishQ)
+    .map((t) => t.replace(/[^a-z0-9]/gi, ""))
+    .filter((t) => t.length >= 2);
+  if (!words.length) return [];
+
+  const foldedWords = words.map((w) => phoneticFold(w).replace(/\s+/g, ""));
+  const skelWords = words.map((w) => consonantSkeleton(w));
+  const MIN = 62; // aggressive: only strong soft matches
+  const hits: Array<{ v: T; score: number }> = [];
+
+  for (const e of index) {
+    // Exact full name
+    if (e.en === englishQ || e.en === q) {
+      hits.push({ v: e.voter, score: 1_000_000 });
+      continue;
+    }
+    if (englishQ.includes(" ") && e.en.includes(englishQ)) {
+      hits.push({ v: e.voter, score: 950_000 });
+      continue;
+    }
+    if (e.vid) {
+      if (e.vid === compact) {
+        hits.push({ v: e.voter, score: 990_000 });
+        continue;
+      }
+      if (e.vid.startsWith(compact) && compact.length >= 3) {
+        hits.push({ v: e.voter, score: 920_000 });
+        continue;
+      }
+    }
+
+    const personParts: Array<{ score: number; pos: number }> = [];
+    const otherParts: number[] = [];
+    let weak = false;
+
+    for (let wi = 0; wi < words.length; wi++) {
+      const w = words[wi]!;
+      const person = scoreTokenLists(
+        e.enTokens,
+        e.enFolded,
+        e.enSkel,
+        w,
+        foldedWords[wi]!,
+        skelWords[wi]!
+      );
+      // Telugu substring as light person boost
+      if (person.score < 70 && e.telugu.includes(w) && w.length >= 3) {
+        person.score = Math.max(person.score, 70);
+      }
+      const rel = scoreTokenLists(
+        e.relTokens,
+        e.relFolded,
+        e.relSkel,
+        w,
+        foldedWords[wi]!,
+        skelWords[wi]!
+      );
+      personParts.push(person);
+      otherParts.push(rel.score);
+      if (words.length > 1 && Math.max(person.score, rel.score) < MIN) {
+        weak = true;
+        break;
+      }
+    }
+    if (weak) continue;
+
+    const personScores = personParts.map((p) => p.score);
+    const combined = personParts.map((p, i) =>
+      Math.max(p.score, (otherParts[i] || 0) - 8)
+    );
+    const maxCombined = Math.max(...combined, 0);
+    if (maxCombined < MIN) continue;
+
+    const avg = combined.reduce((a, b) => a + b, 0) / combined.length;
+    const allPersonExact = personScores.every((s) => s >= 100);
+    const allStrong = combined.every((s) => s >= 88);
+    const earliest = Math.min(...personParts.map((p) => p.pos));
+
+    let tier = 0;
+    if (allPersonExact) tier = 800_000;
+    else if (allStrong && personScores.every((s) => s >= 88)) tier = 700_000;
+    else if (personScores.some((s) => s >= 100)) tier = 600_000;
+    else if (personScores.some((s) => s >= 88)) tier = 500_000;
+    else if (combined.some((s) => s >= 78)) tier = 400_000;
+    else tier = 300_000;
+
+    const score =
+      tier +
+      Math.round(avg * 1000) +
+      Math.max(0, 50 - earliest * 10) * 100 +
+      Math.max(0, 40 - Math.min(e.nameLen, 40));
+
+    hits.push({ v: e.voter, score });
+  }
+
+  hits.sort((a, b) => b.score - a.score);
+  return take(hits.map((h) => h.v));
 }
