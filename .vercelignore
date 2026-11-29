@@ -1,0 +1,7 @@
+python-services/**
+python-services/face-service/.venv/**
+storage/**
+**/.venv/**
+**/__pycache__/**
+*.pdf
+.git/**

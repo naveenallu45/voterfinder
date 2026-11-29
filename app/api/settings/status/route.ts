@@ -69,7 +69,8 @@ export async function GET() {
     const storage = storageStatus();
     const faceOk = Boolean(
       health &&
-        (health.status === "ok" ||
+        ((health as { warmup_ready?: boolean }).warmup_ready ||
+          health.status === "ok" ||
           health.deepface_available ||
           (health as { insightface_available?: boolean }).insightface_available)
     );

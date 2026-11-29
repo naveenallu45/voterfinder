@@ -311,6 +311,20 @@ Failed pages/records are logged in `import_errors` without aborting the whole jo
 
 ---
 
+## Deploy (Vercel + Docker face service)
+
+**Next.js (Vercel)**  
+- Project **Root Directory** = repo root (`.` / blank), **not** `python-services/face-service`.
+- Set env vars in Vercel (`DATABASE_URL`, `AUTH_SECRET`, Neon storage, `FACE_SERVICE_URL` → your public face-service HTTPS URL).
+- Face / PDF / InsightFace **cannot** run on Vercel (bundle ≫ 500MB).
+
+**Face service (Railway / Render / Fly)**  
+- Use `python-services/face-service/Dockerfile`.
+- Expose port `8001`, set the same DB + storage env vars.
+- Point Vercel `FACE_SERVICE_URL` at that service.
+
+---
+
 ## Production (Ubuntu VPS) sketch
 
 1. Install Node, Python 3.12 venv, PostgreSQL + pgvector, Tesseract.

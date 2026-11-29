@@ -1,0 +1,18 @@
+# Keep Fly/Docker context small — only face-service source is needed
+**/.git
+**/.venv
+**/node_modules
+**/.next
+**/__pycache__
+**/*.pyc
+**/storage
+**/*.pdf
+**/.env
+**/.env.*
+!**/.env.example
+**/agent-transcripts
+**/.cursor
+**/npm-cache
+**/.npm-cache
+python-services/face-service/.venv
+python-services/face-service/**/__pycache__

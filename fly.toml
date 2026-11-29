@@ -1,0 +1,15 @@
+# Face service lives under python-services/face-service/
+# Deploy with:
+#   cd python-services/face-service && fly deploy
+#
+# This root file is only a pointer — do not `fly deploy` from repo root
+# unless you override dockerfile + build context.
+
+app = "voterfinder-face"
+primary_region = "sin"
+
+[build]
+  dockerfile = "python-services/face-service/Dockerfile"
+
+# NOTE: Dockerfile COPY paths assume build context = face-service folder.
+# Prefer: cd python-services/face-service && fly deploy

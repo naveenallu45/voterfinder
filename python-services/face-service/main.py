@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -31,9 +32,11 @@ logger = logging.getLogger("face-service")
 
 MAX_IMAGE_MB = int(os.environ.get("MAX_IMAGE_SIZE_MB", "10"))
 
+# Do not block uvicorn startup on InsightFace load — Fly health checks need /health ASAP.
+_warmup_state: dict[str, Any] = {"ready": False, "error": None, "result": None}
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+
+def _run_warmup() -> None:
     logger.info(
         "Warming up face stack model=%s detector=%s pack=%s",
         face_engine.FACE_MODEL,
@@ -42,9 +45,17 @@ async def lifespan(_app: FastAPI):
     )
     try:
         result = face_engine.warmup()
+        _warmup_state["result"] = result
+        _warmup_state["ready"] = bool(result.get("ready"))
         logger.info("Warmup result: %s", result)
     except Exception as exc:  # noqa: BLE001
+        _warmup_state["error"] = str(exc)
         logger.warning("Face warmup skipped/failed: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_run_warmup, name="face-warmup", daemon=True).start()
     yield
 
 
@@ -133,13 +144,18 @@ def _sanitize_db_url(url: str) -> str:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    insight = face_engine.insightface_available()
+    ready = _warmup_state["ready"] or insight
     return {
-        "status": "ok",
+        # Always return 200 so Fly/proxy health checks pass while models load.
+        "status": "ok" if ready else "starting",
+        "warmup_ready": ready,
+        "warmup_error": _warmup_state.get("error"),
         "model": face_engine.FACE_MODEL,
         "detector": face_engine.DETECTOR_BACKEND,
         "backend": face_engine.active_backend(),
         "insightface_pack": face_engine.INSIGHTFACE_PACK,
-        "insightface_available": face_engine.insightface_available(),
+        "insightface_available": insight,
         "embedding_dim": face_engine.EMBEDDING_DIM,
         "min_face_confidence": face_engine.MIN_FACE_CONFIDENCE,
         "min_face_size": face_engine.MIN_FACE_SIZE,
