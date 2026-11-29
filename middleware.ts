@@ -15,12 +15,15 @@ function isPublic(pathname: string): boolean {
   if (pathname.startsWith("/_next")) return true;
   if (pathname === "/favicon.ico") return true;
 
-  // Voter Finder search + detail — no login required
+  // Voter Finder + Photo Search — no login required
   if (pathname === "/" || pathname.startsWith("/voters/")) return true;
+  if (pathname === "/photo-search") return true;
   if (pathname === "/api/voters" || pathname.startsWith("/api/voters/")) return true;
   if (pathname === "/api/wards") return true;
-  // Photos on voter cards / profiles
+  if (pathname === "/api/photo-search") return true;
+  // Photos on voter cards / profiles / search captures
   if (pathname.startsWith("/api/images/voters/")) return true;
+  if (pathname.startsWith("/api/images/temp/search/")) return true;
 
   return false;
 }

@@ -18,10 +18,12 @@ import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils/cn";
 import { Button } from "@/components/ui/button";
 
-const publicNav = [{ href: "/", label: "Voter Finder", icon: Search }];
+const publicNav = [
+  { href: "/", label: "Voter Finder", icon: Search },
+  { href: "/photo-search", label: "Photo Search", icon: Camera },
+];
 
 const staffNav = [
-  { href: "/photo-search", label: "Photo Search", icon: Camera },
   { href: "/import", label: "Import PDF", icon: FileUp },
   { href: "/import-history", label: "Import History", icon: History },
   { href: "/settings", label: "Settings", icon: Settings },
